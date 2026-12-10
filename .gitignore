@@ -10,9 +10,14 @@ bundles/
 out/
 *.pem
 *.so
+
+# Runtime queue state
+distil_jobs.json
+distil_jobs.json.tmp
 # Secrets
 .env
 
 # Local setup
 CLAUDE.md
 wandb/
+
