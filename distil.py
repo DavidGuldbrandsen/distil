@@ -58,20 +58,6 @@ PARQUET_SCHEMA = pa.schema([
 ])
 
 
-def _fmt_progress_bar(pct: float, width: int = 20) -> str:
-    filled = int(round(width * max(0.0, min(100.0, pct)) / 100.0))
-    return "[" + ("█" * filled) + ("░" * (width - filled)) + "]"
-
-
-def _fmt_eta(seconds: float) -> str:
-    s = max(0, int(seconds))
-    h, rem = divmod(s, 3600)
-    m, sec = divmod(rem, 60)
-    if h > 0:
-        return f"{h}h {m:02d}m"
-    return f"{m}m {sec:02d}s"
-
-
 def ensure_model_weights(repo_id: str, local_dir: str) -> str:
     """Downloads the model directly into local_dir if weights are missing."""
     model_dir = Path(local_dir)
@@ -109,6 +95,7 @@ def load_teacher_model(model_dir: str) -> AutoModelForCausalLM:
             local_files_only=True,
         )
     except ImportError:
+        # Fallback if accelerate is not installed
         model = AutoModelForCausalLM.from_pretrained(
             model_dir,
             dtype=torch.bfloat16,
@@ -459,7 +446,7 @@ def process_shard(
     tokens_done = 0
     k_sum = 0
     row_buf: List[Dict[str, Any]] = []
-    batch_items: List[Tuple[str, int, List[int], float]] = []
+    batch_items: List[Tuple[str, int, List[int]]] = []
     batch_max_len = 0
 
     def _flush_rows():
@@ -470,7 +457,7 @@ def process_shard(
         row_buf.clear()
 
     def _run_batch():
-        nonlocal tokens_done, k_sum, last_hb, batch_max_len, docs_done
+        nonlocal tokens_done, k_sum, last_hb, batch_max_len
         if not batch_items:
             return
         batch_credit = sum(x[3] for x in batch_items)
