@@ -99,6 +99,7 @@ def _init_default_state() -> Dict[str, Any]:
                 "tokens_done": 0,
                 "tok_per_sec": 0.0,
                 "avg_k": 0.0,
+                "progress_pct": 0.0,
                 "size_bytes": 0,
             }
             for shard_name in shard_names
@@ -129,6 +130,7 @@ def _expire_stale_leases(state: Dict[str, Any], now: float) -> bool:
                 s["worker_id"] = None
                 s["lease_until"] = None
                 s["tok_per_sec"] = 0.0
+                s["progress_pct"] = 0.0
                 changed = True
     return changed
 
@@ -152,6 +154,9 @@ def _sync_existing_outputs(state: Dict[str, Any]) -> bool:
 
         for shard_name, s in ds.get("shards", {}).items():
             if s.get("status") == "done":
+                if s.get("progress_pct", 0.0) != 100.0:
+                    s["progress_pct"] = 100.0
+                    changed = True
                 continue
             base_name = os.path.splitext(shard_name)[0]
             out_path = os.path.join(out_dir, f"{base_name}_p99_k{MAX_K}.parquet")
@@ -161,6 +166,7 @@ def _sync_existing_outputs(state: Dict[str, Any]) -> bool:
                 s["size_bytes"] = os.path.getsize(out_path)
                 s["lease_until"] = None
                 s["tok_per_sec"] = 0.0
+                s["progress_pct"] = 100.0
                 s["updated_at"] = now
                 s["completed_at"] = s.get("completed_at") or os.path.getmtime(out_path)
                 if pq is not None and not s.get("tokens_done"):
@@ -223,6 +229,7 @@ def get_status() -> Dict[str, Any]:
                         "tokens_done": s.get("tokens_done", 0),
                         "tok_per_sec": s.get("tok_per_sec", 0.0),
                         "avg_k": s.get("avg_k", 0.0),
+                        "progress_pct": float(s.get("progress_pct", 0.0)),
                         "lease_left_sec": max(0, int((s.get("lease_until") or 0) - now)),
                     })
 
@@ -238,6 +245,7 @@ def claim_job(body: Dict[str, Any]) -> Dict[str, Any]:
     worker_id = str(body.get("worker_id") or "unknown_worker").strip()
     gpu_info = str(body.get("gpu_info") or "").strip()
     dataset = str(body.get("dataset") or "").strip()
+    exclude_shard = str(body.get("exclude_shard") or "").strip()
     now = time.time()
 
     with _LOCK:
@@ -248,7 +256,10 @@ def claim_job(body: Dict[str, Any]) -> Dict[str, Any]:
         if not ds:
             return {"job": None, "error": f"Unknown dataset: {dataset}"}
 
+        # Resume an existing lease for this worker, skipping any shard currently uploading
         for shard_name, s in ds["shards"].items():
+            if shard_name == exclude_shard:
+                continue
             if s["status"] == "in_progress" and s.get("worker_id") == worker_id:
                 s["lease_until"] = now + LEASE_SECONDS
                 s["updated_at"] = now
@@ -263,7 +274,10 @@ def claim_job(body: Dict[str, Any]) -> Dict[str, Any]:
                     }
                 }
 
+        # Claim next pending shard
         for shard_name, s in ds["shards"].items():
+            if shard_name == exclude_shard:
+                continue
             if s["status"] == "pending":
                 s["status"] = "in_progress"
                 s["worker_id"] = worker_id
@@ -271,6 +285,7 @@ def claim_job(body: Dict[str, Any]) -> Dict[str, Any]:
                 s["claimed_at"] = now
                 s["updated_at"] = now
                 s["lease_until"] = now + LEASE_SECONDS
+                s["progress_pct"] = 0.0
                 state["updated_at"] = now
                 _atomic_save(state)
                 print(f"[Claim] {worker_id} ({gpu_info}) -> {dataset}/{shard_name}", flush=True)
@@ -298,6 +313,10 @@ def heartbeat_job(body: Dict[str, Any]) -> Dict[str, Any]:
         if not s:
             return {"ok": False, "error": "Shard not found"}
 
+        # Never let a late heartbeat revert a completed shard back to in_progress
+        if s.get("status") == "done":
+            return {"ok": True, "already_done": True}
+
         s["status"] = "in_progress"
         s["worker_id"] = worker_id or s.get("worker_id")
         if "gpu_info" in body:
@@ -308,6 +327,8 @@ def heartbeat_job(body: Dict[str, Any]) -> Dict[str, Any]:
             s["tok_per_sec"] = float(body["tok_per_sec"])
         if "avg_k" in body:
             s["avg_k"] = float(body["avg_k"])
+        if "progress_pct" in body:
+            s["progress_pct"] = float(body["progress_pct"])
         s["updated_at"] = now
         s["lease_until"] = now + LEASE_SECONDS
         state["updated_at"] = now
@@ -336,6 +357,7 @@ def complete_job(body: Dict[str, Any]) -> Dict[str, Any]:
         if "avg_k" in body:
             s["avg_k"] = float(body["avg_k"])
         s["tok_per_sec"] = 0.0
+        s["progress_pct"] = 100.0
         s["lease_until"] = None
         s["updated_at"] = now
         s["completed_at"] = now
@@ -364,6 +386,7 @@ def reset_shard(body: Dict[str, Any]) -> Dict[str, Any]:
         s["worker_id"] = None
         s["lease_until"] = None
         s["tok_per_sec"] = 0.0
+        s["progress_pct"] = 0.0
         s["updated_at"] = now
         state["updated_at"] = now
         _atomic_save(state)
@@ -385,6 +408,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .card-title { font-weight:bold; font-size:15px; margin-bottom:6px; color:#61afef; }
   .bar-bg { background:#101216; height:10px; border-radius:5px; overflow:hidden; margin:8px 0; }
   .bar-fill { background:#98c379; height:100%; transition:width 0.3s; }
+  .prog-wrap { display:flex; align-items:center; gap:8px; min-width:130px; }
+  .mini-bar-bg { flex:1; background:#101216; height:8px; border-radius:4px; overflow:hidden; }
+  .mini-bar-fill { background:#61afef; height:100%; transition:width 0.3s; }
+  .mini-bar-fill.done { background:#98c379; }
   .meta { font-family:"Cascadia Code",Consolas,monospace; font-size:12px; color:#abb2bf; line-height:1.6; }
   table { width:100%; border-collapse:collapse; background:#1b1f27; border:1px solid #2e3440; font-family:"Cascadia Code",Consolas,monospace; font-size:12px; }
   th, td { padding:7px 10px; border-bottom:1px solid #262b34; text-align:left; }
@@ -404,8 +431,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <h2>Active Workers</h2>
   <table>
-    <thead><tr><th>Worker</th><th>GPU</th><th>Dataset / Shard</th><th>Tokens</th><th>Speed</th><th>Avg K</th><th>Lease Left</th></tr></thead>
-    <tbody id="workers-body"><tr><td colspan="7">No active workers</td></tr></tbody>
+    <thead><tr><th>Worker</th><th>GPU</th><th>Dataset / Shard</th><th>Progress</th><th>Tokens</th><th>Speed</th><th>Avg K</th><th>Lease Left</th></tr></thead>
+    <tbody id="workers-body"><tr><td colspan="8">No active workers</td></tr></tbody>
   </table>
 
   <h2>Shards</h2>
@@ -422,7 +449,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <span id="last-upd" class="meta"></span>
   </div>
   <table>
-    <thead><tr><th>Shard</th><th>Status</th><th>Worker</th><th>Tokens</th><th>Speed</th><th>Avg K</th><th>Size</th><th>Action</th></tr></thead>
+    <thead><tr><th>Shard</th><th>Status</th><th>Progress</th><th>Worker</th><th>Tokens</th><th>Speed</th><th>Avg K</th><th>Size</th><th>Action</th></tr></thead>
     <tbody id="shards-body"></tbody>
   </table>
 
@@ -431,6 +458,14 @@ let LAST_DATA = null;
 
 function fmtNum(n) { return (n || 0).toLocaleString(); }
 function fmtBytes(b) { return b ? (b / (1024**3)).toFixed(2) + " GB" : "-"; }
+function fmtProg(pct, status) {
+  const p = Math.max(0, Math.min(100, status === "done" ? 100 : (pct || 0)));
+  const cls = status === "done" ? "mini-bar-fill done" : "mini-bar-fill";
+  return `<div class="prog-wrap">
+    <div class="mini-bar-bg"><div class="${cls}" style="width:${p.toFixed(1)}%"></div></div>
+    <span>${p.toFixed(1)}%</span>
+  </div>`;
+}
 
 async function requeue(ds, shard) {
   if (!confirm(`Reset ${ds}/${shard} back to pending?`)) return;
@@ -456,6 +491,7 @@ function renderShards() {
     rows.push(`<tr>
       <td>${name}</td>
       <td><span class="badge ${s.status}">${s.status}</span></td>
+      <td>${fmtProg(s.progress_pct, s.status)}</td>
       <td>${s.worker_id || "-"}</td>
       <td>${fmtNum(s.tokens_done)}</td>
       <td>${s.tok_per_sec ? fmtNum(Math.round(s.tok_per_sec)) + " tok/s" : "-"}</td>
@@ -464,7 +500,7 @@ function renderShards() {
       <td>${s.status !== "pending" ? `<button onclick="requeue('${dsName}','${name}')">Requeue</button>` : ""}</td>
     </tr>`);
   }
-  tbody.innerHTML = rows.join("") || '<tr><td colspan="8">No matching shards</td></tr>';
+  tbody.innerHTML = rows.join("") || '<tr><td colspan="9">No matching shards</td></tr>';
 }
 
 async function refresh() {
@@ -499,12 +535,13 @@ async function refresh() {
 
     const wBody = document.getElementById("workers-body");
     if (data.active_workers.length === 0) {
-      wBody.innerHTML = '<tr><td colspan="7">No active workers</td></tr>';
+      wBody.innerHTML = '<tr><td colspan="8">No active workers</td></tr>';
     } else {
       wBody.innerHTML = data.active_workers.map(w => `<tr>
         <td>${w.worker_id}</td>
         <td>${w.gpu_info}</td>
         <td>${w.dataset}/${w.shard_name}</td>
+        <td>${fmtProg(w.progress_pct, "in_progress")}</td>
         <td>${fmtNum(w.tokens_done)}</td>
         <td>${fmtNum(Math.round(w.tok_per_sec))} tok/s</td>
         <td>${w.avg_k ? w.avg_k.toFixed(1) : "-"}</td>

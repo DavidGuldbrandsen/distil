@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import os
+
+# Must be set before importing torch so the CUDA caching allocator reads it on init
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import http.client
 import json
-import os
 import socket
 import ssl
 import sys
@@ -28,6 +32,7 @@ ACTIVE_DATASET = "danish_dynaword"
 DISTIL_API_KEY = ""
 INSECURE_TLS = False
 
+MODEL_REPO_ID = "Qwen/Qwen3-8B-Base"
 MODEL_PATH = os.path.expanduser("~/models/Qwen3-8B-Base")
 SCRATCH_DIR = os.path.expanduser("~/.cache/qwen_distil_scratch")
 
@@ -37,6 +42,7 @@ CUM_PROB_TARGET = 0.99
 
 HEARTBEAT_INTERVAL_SEC = 30.0
 FLUSH_ROWS = 256
+SORT_BUFFER_SIZE = 512
 STREAM_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MB
 # ==============================================================================
 
@@ -50,6 +56,68 @@ PARQUET_SCHEMA = pa.schema([
     ("topk_logits", pa.binary()),
     ("logsumexp", pa.binary()),
 ])
+
+
+def _fmt_progress_bar(pct: float, width: int = 20) -> str:
+    filled = int(round(width * max(0.0, min(100.0, pct)) / 100.0))
+    return "[" + ("█" * filled) + ("░" * (width - filled)) + "]"
+
+
+def _fmt_eta(seconds: float) -> str:
+    s = max(0, int(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h {m:02d}m"
+    return f"{m}m {sec:02d}s"
+
+
+def ensure_model_weights(repo_id: str, local_dir: str) -> str:
+    """Downloads the model directly into local_dir if weights are missing."""
+    model_dir = Path(local_dir)
+    has_config = (model_dir / "config.json").is_file()
+    has_weights = any(model_dir.glob("*.safetensors")) or any(model_dir.glob("*.bin"))
+    if has_config and has_weights:
+        return str(model_dir)
+
+    print(f"Model weights not found in {model_dir}. Downloading {repo_id}...", flush=True)
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError:
+        print(
+            "Error: huggingface_hub is required to auto-download weights.\n"
+            "Install it with: pip install huggingface_hub",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_download(repo_id=repo_id, local_dir=str(model_dir))
+    print(f"✓ Downloaded {repo_id} to {model_dir}", flush=True)
+    return str(model_dir)
+
+
+def load_teacher_model(model_dir: str) -> AutoModelForCausalLM:
+    """Loads BF16 weights with minimal CPU RAM overhead."""
+    try:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_dir,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+            low_cpu_mem_usage=True,
+            device_map="cuda:0",
+            local_files_only=True,
+        )
+    except ImportError:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_dir,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+            low_cpu_mem_usage=True,
+            local_files_only=True,
+        ).to("cuda")
+    model.eval()
+    return model
 
 
 def _make_ssl_context() -> ssl.SSLContext:
@@ -121,7 +189,6 @@ def upload_shard(
     shard_name: str,
     worker_id: str,
     out_path: Path,
-    in_path: Path,
     tokens_done: int,
     avg_k: float,
 ) -> None:
@@ -176,12 +243,11 @@ def upload_shard(
                     f"({file_size / (1024**3):.2f} GB @ {mbps:.1f} MB/s)",
                     flush=True,
                 )
-                for p in (out_path, in_path):
-                    if p.exists():
-                        try:
-                            p.unlink()
-                        except OSError:
-                            pass
+                if out_path.exists():
+                    try:
+                        out_path.unlink()
+                    except OSError:
+                        pass
                 return
             raise RuntimeError(f"HTTP {resp.status}: {body}")
         except Exception as e:
@@ -217,7 +283,7 @@ def auto_tune_vram() -> Tuple[str, float, int, int]:
         return props.name, vram_gb, 16384, 4096
     if vram_gb >= 30.0:
         return props.name, vram_gb, 12288, 2048
-    return props.name, vram_gb, 4096, 1024
+    return props.name, vram_gb, 4096, 512
 
 
 def iter_windows(
@@ -231,6 +297,7 @@ def iter_windows(
     text_col = "text" if "text" in cols else cols[0]
     has_source = "source" in cols
     read_cols = [text_col, "source"] if has_source else [text_col]
+    pending_skipped = 0
 
     for batch in pf.iter_batches(batch_size=512, columns=read_cols):
         texts = batch.column(text_col).to_pylist()
@@ -238,12 +305,15 @@ def iter_windows(
 
         for text, src in zip(texts, sources):
             if not text or not isinstance(text, str):
+                pending_skipped += 1
                 continue
             ids = tokenizer.encode(text, add_special_tokens=False)
             n = len(ids)
             if n < 2:
+                pending_skipped += 1
                 continue
 
+            wins = []
             start = 0
             while start < n:
                 end = min(start + seq_len, n)
@@ -251,16 +321,27 @@ def iter_windows(
                 if len(win) < 2:
                     break
                 overlap = 0 if start == 0 else max(0, seq_len - stride)
-                yield (src or "", overlap, win)
+                wins.append((src or "", overlap, win))
                 if end == n:
                     break
                 start += stride
+
+            if not wins:
+                pending_skipped += 1
+                continue
+
+            credit = 1.0 / len(wins)
+            for idx, (w_src, w_ov, w_toks) in enumerate(wins):
+                c = credit + (pending_skipped if idx == 0 else 0.0)
+                if idx == 0:
+                    pending_skipped = 0
+                yield (w_src, w_ov, w_toks, c)
 
 
 @torch.inference_mode()
 def distill_batch(
     model: AutoModelForCausalLM,
-    batch_items: List[Tuple[str, int, List[int]]],
+    batch_items: List[Tuple[str, int, List[int], float]],
     logit_chunk: int,
 ) -> Tuple[List[Dict[str, Any]], int, int]:
     """Runs one padded batch through Qwen3-8B and extracts variable-K top logits."""
@@ -268,14 +349,16 @@ def distill_batch(
     lengths = [len(x[2]) for x in batch_items]
     max_len = max(lengths)
 
-    input_ids = torch.zeros((bsz, max_len), dtype=torch.long, device="cuda")
-    attention_mask = torch.zeros((bsz, max_len), dtype=torch.long, device="cuda")
-    for i, (_, _, toks) in enumerate(batch_items):
+    # Build on CPU and copy once to GPU to avoid per-row H2D syncs
+    input_ids = torch.zeros((bsz, max_len), dtype=torch.long)
+    attention_mask = torch.zeros((bsz, max_len), dtype=torch.long)
+    for i, (_, _, toks, _) in enumerate(batch_items):
         L = len(toks)
         input_ids[i, :L] = torch.tensor(toks, dtype=torch.long)
         attention_mask[i, :L] = 1
+    input_ids = input_ids.to("cuda", non_blocking=True)
+    attention_mask = attention_mask.to("cuda", non_blocking=True)
 
-    # Run transformer body without materializing full [B, T, V] logits all at once
     base_out = model.model(
         input_ids=input_ids,
         attention_mask=attention_mask,
@@ -285,7 +368,6 @@ def distill_batch(
     hidden = base_out.last_hidden_state  # [B, T, H]
     lm_head = model.lm_head
 
-    # Flatten only valid token positions
     flat_h_list = [hidden[i, :lengths[i]] for i in range(bsz)]
     flat_h = torch.cat(flat_h_list, dim=0)  # [TotalToks, H]
     total_toks = flat_h.shape[0]
@@ -299,19 +381,15 @@ def distill_batch(
         end = min(start + logit_chunk, total_toks)
         logits = lm_head(flat_h[start:end])  # [C, V] bf16
 
-        # Exact full-vocab logsumexp in float32
         lse = torch.logsumexp(logits.float(), dim=-1)  # [C]
 
-        # Top-MAX_K candidates
         top_vals, top_idx = torch.topk(logits, k=MAX_K, dim=-1, largest=True, sorted=True)
         probs = torch.exp(top_vals.float() - lse.unsqueeze(-1))
         cum_probs = torch.cumsum(probs, dim=-1)
 
-        # Keep until cum_prob >= CUM_PROB_TARGET, clamped to [MIN_K, MAX_K]
         below = (cum_probs < CUM_PROB_TARGET).sum(dim=-1) + 1
         k_counts = torch.clamp(below, min=MIN_K, max=MAX_K).to(torch.uint8)
 
-        # Mask out unused tail candidates cleanly
         arange_k = torch.arange(MAX_K, device=logits.device).unsqueeze(0)
         keep_mask = arange_k < k_counts.unsqueeze(1)
 
@@ -331,7 +409,7 @@ def distill_batch(
     cand_offset = 0
     total_k_sum = 0
 
-    for (src, overlap, toks), L in zip(batch_items, lengths):
+    for (src, overlap, toks, _), L in zip(batch_items, lengths):
         counts = all_counts[tok_offset : tok_offset + L]
         lse_slice = all_lse[tok_offset : tok_offset + L]
         m = int(counts.sum())
@@ -373,13 +451,16 @@ def process_shard(
     tmp_out = out_path.with_suffix(".parquet.tmp")
     writer = pq.ParquetWriter(tmp_out, PARQUET_SCHEMA, compression="zstd", compression_level=3)
 
+    total_docs = max(pq.ParquetFile(in_path).metadata.num_rows, 1)
+    docs_done = 0.0
+
     t0 = time.perf_counter()
     last_hb = t0
     tokens_done = 0
     k_sum = 0
     row_buf: List[Dict[str, Any]] = []
-    batch_items: List[Tuple[str, int, List[int]]] = []
-    batch_tok_acc = 0
+    batch_items: List[Tuple[str, int, List[int], float]] = []
+    batch_max_len = 0
 
     def _flush_rows():
         if not row_buf:
@@ -389,26 +470,32 @@ def process_shard(
         row_buf.clear()
 
     def _run_batch():
-        nonlocal tokens_done, k_sum, last_hb, batch_tok_acc
+        nonlocal tokens_done, k_sum, last_hb, batch_max_len, docs_done
         if not batch_items:
             return
+        batch_credit = sum(x[3] for x in batch_items)
         rows, n_toks, n_k = distill_batch(model, batch_items, logit_chunk)
         row_buf.extend(rows)
         tokens_done += n_toks
         k_sum += n_k
+        docs_done += batch_credit
         batch_items.clear()
-        batch_tok_acc = 0
+        batch_max_len = 0
 
         if len(row_buf) >= FLUSH_ROWS:
             _flush_rows()
 
         now = time.perf_counter()
         if now - last_hb >= HEARTBEAT_INTERVAL_SEC:
-            tps = tokens_done / max(now - t0, 1e-6)
+            elapsed = max(now - t0, 1e-6)
+            tps = tokens_done / elapsed
             avg_k = k_sum / max(tokens_done, 1)
+            pct = min(99.9, (docs_done / total_docs) * 100.0)
+            eta_str = _fmt_eta(elapsed * (100.0 - pct) / pct) if pct > 0.1 else "--"
+            bar = _fmt_progress_bar(pct)
             print(
-                f"  [{dataset}/{shard_name}] {tokens_done:,} toks | "
-                f"{tps:,.0f} tok/s | avg_k={avg_k:.1f}",
+                f"  [{dataset}/{shard_name}] {bar} {pct:5.1f}% | "
+                f"{tokens_done:,} toks | {tps:,.0f} tok/s | avg_k={avg_k:.1f} | ETA {eta_str}",
                 flush=True,
             )
             try:
@@ -420,18 +507,33 @@ def process_shard(
                     "tokens_done": tokens_done,
                     "tok_per_sec": round(tps, 1),
                     "avg_k": round(avg_k, 2),
+                    "progress_pct": round(pct, 1),
                 })
             except Exception as e:
                 print(f"  [Heartbeat Warning] {e}", flush=True)
             last_hb = now
 
-    try:
+    def _iter_sorted_windows():
+        buf = []
         for item in iter_windows(in_path, tokenizer, seq_len, stride):
+            buf.append(item)
+            if len(buf) >= SORT_BUFFER_SIZE:
+                buf.sort(key=lambda x: len(x[2]))
+                yield from buf
+                buf.clear()
+        if buf:
+            buf.sort(key=lambda x: len(x[2]))
+            yield from buf
+
+    try:
+        for item in _iter_sorted_windows():
             L = len(item[2])
-            if batch_items and (batch_tok_acc + L > batch_tokens):
+            new_max = max(batch_max_len, L)
+            if batch_items and ((len(batch_items) + 1) * new_max > batch_tokens):
                 _run_batch()
+                new_max = L
             batch_items.append(item)
-            batch_tok_acc += L
+            batch_max_len = new_max
 
         _run_batch()
         _flush_rows()
@@ -461,15 +563,12 @@ def main() -> None:
     worker_id = socket.gethostname()
     gpu_info = f"{gpu_name} ({vram_gb:.1f} GB)"
 
-    print(f"Loading Qwen teacher (eager BF16, sdpa, strict offline) from: {MODEL_PATH}", flush=True)
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, local_files_only=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_PATH,
-        torch_dtype=torch.bfloat16,
-        attn_implementation="sdpa",
-        local_files_only=True,
-    ).to("cuda")
-    model.eval()
+    model_dir = ensure_model_weights(MODEL_REPO_ID, MODEL_PATH)
+
+    print(f"Loading Qwen teacher (eager BF16, sdpa, strict offline) from: {model_dir}", flush=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    tokenizer.model_max_length = int(1e9)
+    model = load_teacher_model(model_dir)
     print(f"✓ Loaded {type(model).__name__} on {gpu_name}", flush=True)
 
     print(f"Worker ID        : {worker_id} ({gpu_info})")
@@ -479,14 +578,17 @@ def main() -> None:
     print(f"Auto Batch/Chunk : {batch_tokens} / {logit_chunk}\n", flush=True)
 
     upload_thread: Optional[threading.Thread] = None
+    uploading_shard: Optional[str] = None
 
     try:
         while True:
+            active_upload = uploading_shard if (upload_thread is not None and upload_thread.is_alive()) else None
             try:
                 resp = api_post("/api/distil/claim", {
                     "worker_id": worker_id,
                     "gpu_info": gpu_info,
                     "dataset": ACTIVE_DATASET,
+                    "exclude_shard": active_upload or "",
                 })
             except Exception as e:
                 print(f"[Claim Error] {e}. Retrying in 15s...", flush=True)
@@ -530,13 +632,21 @@ def main() -> None:
                 out_path=out_path,
             )
 
+            # Free input shard immediately to minimize scratch disk usage
+            if in_path.exists():
+                try:
+                    in_path.unlink()
+                except OSError:
+                    pass
+
             # Wait for any previous background upload before starting the next
             if upload_thread is not None and upload_thread.is_alive():
                 upload_thread.join()
 
+            uploading_shard = shard_name
             upload_thread = threading.Thread(
                 target=upload_shard,
-                args=(dataset, shard_name, worker_id, out_path, in_path, tokens_done, avg_k),
+                args=(dataset, shard_name, worker_id, out_path, tokens_done, avg_k),
                 daemon=False,
             )
             upload_thread.start()
