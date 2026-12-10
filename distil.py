@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import os
+
+# Must be set before importing torch so the CUDA caching allocator reads it on init
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import http.client
 import json
-import os
 import socket
 import ssl
 import sys
@@ -28,6 +32,7 @@ ACTIVE_DATASET = "danish_dynaword"
 DISTIL_API_KEY = ""
 INSECURE_TLS = False
 
+MODEL_REPO_ID = "Qwen/Qwen3-8B-Base"
 MODEL_PATH = os.path.expanduser("~/models/Qwen3-8B-Base")
 SCRATCH_DIR = os.path.expanduser("~/.cache/qwen_distil_scratch")
 
@@ -50,6 +55,55 @@ PARQUET_SCHEMA = pa.schema([
     ("topk_logits", pa.binary()),
     ("logsumexp", pa.binary()),
 ])
+
+
+def ensure_model_weights(repo_id: str, local_dir: str) -> str:
+    """Downloads the model directly into local_dir if weights are missing."""
+    model_dir = Path(local_dir)
+    has_config = (model_dir / "config.json").is_file()
+    has_weights = any(model_dir.glob("*.safetensors")) or any(model_dir.glob("*.bin"))
+    if has_config and has_weights:
+        return str(model_dir)
+
+    print(f"Model weights not found in {model_dir}. Downloading {repo_id}...", flush=True)
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError:
+        print(
+            "Error: huggingface_hub is required to auto-download weights.\n"
+            "Install it with: pip install huggingface_hub",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_download(repo_id=repo_id, local_dir=str(model_dir))
+    print(f"✓ Downloaded {repo_id} to {model_dir}", flush=True)
+    return str(model_dir)
+
+
+def load_teacher_model(model_dir: str) -> AutoModelForCausalLM:
+    """Loads BF16 weights with minimal CPU RAM overhead."""
+    try:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_dir,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+            low_cpu_mem_usage=True,
+            device_map="cuda:0",
+            local_files_only=True,
+        )
+    except ImportError:
+        # Fallback if accelerate is not installed
+        model = AutoModelForCausalLM.from_pretrained(
+            model_dir,
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+            low_cpu_mem_usage=True,
+            local_files_only=True,
+        ).to("cuda")
+    model.eval()
+    return model
 
 
 def _make_ssl_context() -> ssl.SSLContext:
@@ -217,7 +271,7 @@ def auto_tune_vram() -> Tuple[str, float, int, int]:
         return props.name, vram_gb, 16384, 4096
     if vram_gb >= 30.0:
         return props.name, vram_gb, 12288, 2048
-    return props.name, vram_gb, 4096, 1024
+    return props.name, vram_gb, 4096, 512
 
 
 def iter_windows(
@@ -379,7 +433,7 @@ def process_shard(
     k_sum = 0
     row_buf: List[Dict[str, Any]] = []
     batch_items: List[Tuple[str, int, List[int]]] = []
-    batch_tok_acc = 0
+    batch_max_len = 0
 
     def _flush_rows():
         if not row_buf:
@@ -389,7 +443,7 @@ def process_shard(
         row_buf.clear()
 
     def _run_batch():
-        nonlocal tokens_done, k_sum, last_hb, batch_tok_acc
+        nonlocal tokens_done, k_sum, last_hb, batch_max_len
         if not batch_items:
             return
         rows, n_toks, n_k = distill_batch(model, batch_items, logit_chunk)
@@ -397,7 +451,7 @@ def process_shard(
         tokens_done += n_toks
         k_sum += n_k
         batch_items.clear()
-        batch_tok_acc = 0
+        batch_max_len = 0
 
         if len(row_buf) >= FLUSH_ROWS:
             _flush_rows()
@@ -428,10 +482,12 @@ def process_shard(
     try:
         for item in iter_windows(in_path, tokenizer, seq_len, stride):
             L = len(item[2])
-            if batch_items and (batch_tok_acc + L > batch_tokens):
+            new_max = max(batch_max_len, L)
+            if batch_items and ((len(batch_items) + 1) * new_max > batch_tokens):
                 _run_batch()
+                new_max = L
             batch_items.append(item)
-            batch_tok_acc += L
+            batch_max_len = new_max
 
         _run_batch()
         _flush_rows()
@@ -461,15 +517,12 @@ def main() -> None:
     worker_id = socket.gethostname()
     gpu_info = f"{gpu_name} ({vram_gb:.1f} GB)"
 
-    print(f"Loading Qwen teacher (eager BF16, sdpa, strict offline) from: {MODEL_PATH}", flush=True)
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, local_files_only=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_PATH,
-        torch_dtype=torch.bfloat16,
-        attn_implementation="sdpa",
-        local_files_only=True,
-    ).to("cuda")
-    model.eval()
+    model_dir = ensure_model_weights(MODEL_REPO_ID, MODEL_PATH)
+
+    print(f"Loading Qwen teacher (eager BF16, sdpa, strict offline) from: {model_dir}", flush=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    tokenizer.model_max_length = int(1e9)
+    model = load_teacher_model(model_dir)
     print(f"✓ Loaded {type(model).__name__} on {gpu_name}", flush=True)
 
     print(f"Worker ID        : {worker_id} ({gpu_info})")
