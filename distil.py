@@ -1,0 +1,552 @@
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import socket
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+# ==============================================================================
+# CONFIGURATION
+# ==============================================================================
+SERVER_URL = "https://sg.otiumcode.com:9012"
+ACTIVE_DATASET = "danish_dynaword"
+DISTIL_API_KEY = ""
+INSECURE_TLS = False
+
+MODEL_PATH = os.path.expanduser("~/models/Qwen3-8B-Base")
+SCRATCH_DIR = os.path.expanduser("~/.cache/qwen_distil_scratch")
+
+MIN_K = 4
+MAX_K = 64
+CUM_PROB_TARGET = 0.99
+
+HEARTBEAT_INTERVAL_SEC = 30.0
+FLUSH_ROWS = 256
+STREAM_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MB
+# ==============================================================================
+
+PARQUET_SCHEMA = pa.schema([
+    ("source", pa.string()),
+    ("num_tokens", pa.int32()),
+    ("overlap_len", pa.int32()),
+    ("qwen_tokens", pa.binary()),
+    ("topk_counts", pa.binary()),
+    ("topk_ids", pa.binary()),
+    ("topk_logits", pa.binary()),
+    ("logsumexp", pa.binary()),
+])
+
+
+def _make_ssl_context() -> ssl.SSLContext:
+    if INSECURE_TLS:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    return ssl.create_default_context()
+
+
+def _api_headers(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if DISTIL_API_KEY:
+        headers["X-Distil-Key"] = DISTIL_API_KEY
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def api_post(path: str, payload: Dict[str, Any], timeout: float = 30.0) -> Dict[str, Any]:
+    url = SERVER_URL.rstrip("/") + path
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=_api_headers(), method="POST")
+    with urllib.request.urlopen(req, context=_make_ssl_context(), timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def download_shard(dataset: str, shard_name: str, dest_path: Path) -> bool:
+    qs = urllib.parse.urlencode({"dataset": dataset, "shard": shard_name})
+    url = f"{SERVER_URL.rstrip('/')}/api/distil/input?{qs}"
+    tmp_path = dest_path.with_suffix(".parquet.dl")
+
+    for attempt in range(1, 6):
+        try:
+            headers = {"X-Distil-Key": DISTIL_API_KEY} if DISTIL_API_KEY else {}
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            t0 = time.perf_counter()
+            received = 0
+            with urllib.request.urlopen(req, context=_make_ssl_context(), timeout=120.0) as resp:
+                with open(tmp_path, "wb") as f:
+                    while True:
+                        chunk = resp.read(STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        received += len(chunk)
+            os.replace(tmp_path, dest_path)
+            dt = max(time.perf_counter() - t0, 1e-6)
+            print(
+                f"[Download] {dataset}/{shard_name} "
+                f"({received / (1024**2):.1f} MB @ {(received / (1024**2)) / dt:.1f} MB/s)",
+                flush=True,
+            )
+            return True
+        except Exception as e:
+            print(f"[Download Retry {attempt}/5] {dataset}/{shard_name}: {e}", flush=True)
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            time.sleep(min(5 * attempt, 20))
+    return False
+
+
+def upload_shard(
+    dataset: str,
+    shard_name: str,
+    worker_id: str,
+    out_path: Path,
+    in_path: Path,
+    tokens_done: int,
+    avg_k: float,
+) -> None:
+    parsed = urllib.parse.urlparse(SERVER_URL)
+    host = parsed.hostname or "localhost"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    qs = urllib.parse.urlencode({
+        "dataset": dataset,
+        "shard": shard_name,
+        "worker_id": worker_id,
+        "tokens_done": str(tokens_done),
+        "avg_k": f"{avg_k:.2f}",
+    })
+    req_path = f"/api/distil/upload?{qs}"
+    file_size = out_path.stat().st_size
+
+    for attempt in range(1, 6):
+        conn = None
+        try:
+            t0 = time.perf_counter()
+            if parsed.scheme == "https":
+                conn = http.client.HTTPSConnection(host, port, timeout=180, context=_make_ssl_context())
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=180)
+
+            headers = {
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(file_size),
+            }
+            if DISTIL_API_KEY:
+                headers["X-Distil-Key"] = DISTIL_API_KEY
+
+            conn.putrequest("PUT", req_path)
+            for k, v in headers.items():
+                conn.putheader(k, v)
+            conn.endheaders()
+
+            with open(out_path, "rb") as f:
+                while True:
+                    chunk = f.read(STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    conn.send(chunk)
+
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", errors="replace")
+            if resp.status == 200:
+                dt = max(time.perf_counter() - t0, 1e-6)
+                mbps = (file_size / (1024 ** 2)) / dt
+                print(
+                    f"[Upload Done] {dataset}/{shard_name} "
+                    f"({file_size / (1024**3):.2f} GB @ {mbps:.1f} MB/s)",
+                    flush=True,
+                )
+                for p in (out_path, in_path):
+                    if p.exists():
+                        try:
+                            p.unlink()
+                        except OSError:
+                            pass
+                return
+            raise RuntimeError(f"HTTP {resp.status}: {body}")
+        except Exception as e:
+            print(f"[Upload Retry {attempt}/5] {dataset}/{shard_name}: {e}", flush=True)
+            time.sleep(min(10 * attempt, 30))
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    print(f"[Upload FAILED] {dataset}/{shard_name} kept at {out_path}", flush=True)
+
+
+def pack_18bit(ids: np.ndarray) -> bytes:
+    """Packs uint32 token IDs (< 262144) into lo16 bytes + packed 2-bit hi2 bytes."""
+    arr = np.asarray(ids, dtype=np.uint32).ravel()
+    lo16 = (arr & 0xFFFF).astype("<u2").tobytes()
+    hi2 = ((arr >> 16) & 0x03).astype(np.uint8)
+    pad = (-len(hi2)) % 4
+    if pad:
+        hi2 = np.pad(hi2, (0, pad), mode="constant")
+    h = hi2.reshape(-1, 4)
+    packed_hi = (h[:, 0] | (h[:, 1] << 2) | (h[:, 2] << 4) | (h[:, 3] << 6)).astype(np.uint8).tobytes()
+    return lo16 + packed_hi
+
+
+def auto_tune_vram() -> Tuple[str, float, int, int]:
+    props = torch.cuda.get_device_properties(0)
+    vram_gb = props.total_memory / (1024 ** 3)
+    if vram_gb >= 64.0:
+        return props.name, vram_gb, 16384, 4096
+    if vram_gb >= 30.0:
+        return props.name, vram_gb, 12288, 2048
+    return props.name, vram_gb, 4096, 1024
+
+
+def iter_windows(
+    in_path: Path,
+    tokenizer: AutoTokenizer,
+    seq_len: int,
+    stride: int,
+):
+    pf = pq.ParquetFile(in_path)
+    cols = pf.schema_arrow.names
+    text_col = "text" if "text" in cols else cols[0]
+    has_source = "source" in cols
+    read_cols = [text_col, "source"] if has_source else [text_col]
+
+    for batch in pf.iter_batches(batch_size=512, columns=read_cols):
+        texts = batch.column(text_col).to_pylist()
+        sources = batch.column("source").to_pylist() if has_source else [""] * len(texts)
+
+        for text, src in zip(texts, sources):
+            if not text or not isinstance(text, str):
+                continue
+            ids = tokenizer.encode(text, add_special_tokens=False)
+            n = len(ids)
+            if n < 2:
+                continue
+
+            start = 0
+            while start < n:
+                end = min(start + seq_len, n)
+                win = ids[start:end]
+                if len(win) < 2:
+                    break
+                overlap = 0 if start == 0 else max(0, seq_len - stride)
+                yield (src or "", overlap, win)
+                if end == n:
+                    break
+                start += stride
+
+
+@torch.inference_mode()
+def distill_batch(
+    model: AutoModelForCausalLM,
+    batch_items: List[Tuple[str, int, List[int]]],
+    logit_chunk: int,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    """Runs one padded batch through Qwen3-8B and extracts variable-K top logits."""
+    bsz = len(batch_items)
+    lengths = [len(x[2]) for x in batch_items]
+    max_len = max(lengths)
+
+    input_ids = torch.zeros((bsz, max_len), dtype=torch.long, device="cuda")
+    attention_mask = torch.zeros((bsz, max_len), dtype=torch.long, device="cuda")
+    for i, (_, _, toks) in enumerate(batch_items):
+        L = len(toks)
+        input_ids[i, :L] = torch.tensor(toks, dtype=torch.long)
+        attention_mask[i, :L] = 1
+
+    # Run transformer body without materializing full [B, T, V] logits all at once
+    base_out = model.model(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        use_cache=False,
+        return_dict=True,
+    )
+    hidden = base_out.last_hidden_state  # [B, T, H]
+    lm_head = model.lm_head
+
+    # Flatten only valid token positions
+    flat_h_list = [hidden[i, :lengths[i]] for i in range(bsz)]
+    flat_h = torch.cat(flat_h_list, dim=0)  # [TotalToks, H]
+    total_toks = flat_h.shape[0]
+
+    all_counts = np.empty(total_toks, dtype=np.uint8)
+    all_lse = np.empty(total_toks, dtype=np.float32)
+    ids_chunks: List[np.ndarray] = []
+    logits_chunks: List[np.ndarray] = []
+
+    for start in range(0, total_toks, logit_chunk):
+        end = min(start + logit_chunk, total_toks)
+        logits = lm_head(flat_h[start:end])  # [C, V] bf16
+
+        # Exact full-vocab logsumexp in float32
+        lse = torch.logsumexp(logits.float(), dim=-1)  # [C]
+
+        # Top-MAX_K candidates
+        top_vals, top_idx = torch.topk(logits, k=MAX_K, dim=-1, largest=True, sorted=True)
+        probs = torch.exp(top_vals.float() - lse.unsqueeze(-1))
+        cum_probs = torch.cumsum(probs, dim=-1)
+
+        # Keep until cum_prob >= CUM_PROB_TARGET, clamped to [MIN_K, MAX_K]
+        below = (cum_probs < CUM_PROB_TARGET).sum(dim=-1) + 1
+        k_counts = torch.clamp(below, min=MIN_K, max=MAX_K).to(torch.uint8)
+
+        # Mask out unused tail candidates cleanly
+        arange_k = torch.arange(MAX_K, device=logits.device).unsqueeze(0)
+        keep_mask = arange_k < k_counts.unsqueeze(1)
+
+        kept_ids = top_idx[keep_mask].to(torch.int32).cpu().numpy().astype(np.uint32)
+        kept_logits = top_vals[keep_mask].to(torch.float16).cpu().numpy()
+
+        all_counts[start:end] = k_counts.cpu().numpy()
+        all_lse[start:end] = lse.cpu().numpy()
+        ids_chunks.append(kept_ids)
+        logits_chunks.append(kept_logits)
+
+    flat_ids = np.concatenate(ids_chunks) if ids_chunks else np.empty(0, dtype=np.uint32)
+    flat_logits = np.concatenate(logits_chunks) if logits_chunks else np.empty(0, dtype=np.float16)
+
+    rows: List[Dict[str, Any]] = []
+    tok_offset = 0
+    cand_offset = 0
+    total_k_sum = 0
+
+    for (src, overlap, toks), L in zip(batch_items, lengths):
+        counts = all_counts[tok_offset : tok_offset + L]
+        lse_slice = all_lse[tok_offset : tok_offset + L]
+        m = int(counts.sum())
+
+        row_ids = flat_ids[cand_offset : cand_offset + m]
+        row_logits = flat_logits[cand_offset : cand_offset + m]
+
+        rows.append({
+            "source": src,
+            "num_tokens": L,
+            "overlap_len": overlap,
+            "qwen_tokens": pack_18bit(np.asarray(toks, dtype=np.uint32)),
+            "topk_counts": counts.tobytes(),
+            "topk_ids": pack_18bit(row_ids),
+            "topk_logits": row_logits.tobytes(),
+            "logsumexp": lse_slice.tobytes(),
+        })
+        tok_offset += L
+        cand_offset += m
+        total_k_sum += m
+
+    return rows, total_toks, total_k_sum
+
+
+def process_shard(
+    model: AutoModelForCausalLM,
+    tokenizer: AutoTokenizer,
+    worker_id: str,
+    gpu_info: str,
+    dataset: str,
+    shard_name: str,
+    seq_len: int,
+    stride: int,
+    batch_tokens: int,
+    logit_chunk: int,
+    in_path: Path,
+    out_path: Path,
+) -> Tuple[int, float]:
+    tmp_out = out_path.with_suffix(".parquet.tmp")
+    writer = pq.ParquetWriter(tmp_out, PARQUET_SCHEMA, compression="zstd", compression_level=3)
+
+    t0 = time.perf_counter()
+    last_hb = t0
+    tokens_done = 0
+    k_sum = 0
+    row_buf: List[Dict[str, Any]] = []
+    batch_items: List[Tuple[str, int, List[int]]] = []
+    batch_tok_acc = 0
+
+    def _flush_rows():
+        if not row_buf:
+            return
+        table = pa.Table.from_pylist(row_buf, schema=PARQUET_SCHEMA)
+        writer.write_table(table)
+        row_buf.clear()
+
+    def _run_batch():
+        nonlocal tokens_done, k_sum, last_hb, batch_tok_acc
+        if not batch_items:
+            return
+        rows, n_toks, n_k = distill_batch(model, batch_items, logit_chunk)
+        row_buf.extend(rows)
+        tokens_done += n_toks
+        k_sum += n_k
+        batch_items.clear()
+        batch_tok_acc = 0
+
+        if len(row_buf) >= FLUSH_ROWS:
+            _flush_rows()
+
+        now = time.perf_counter()
+        if now - last_hb >= HEARTBEAT_INTERVAL_SEC:
+            tps = tokens_done / max(now - t0, 1e-6)
+            avg_k = k_sum / max(tokens_done, 1)
+            print(
+                f"  [{dataset}/{shard_name}] {tokens_done:,} toks | "
+                f"{tps:,.0f} tok/s | avg_k={avg_k:.1f}",
+                flush=True,
+            )
+            try:
+                api_post("/api/distil/heartbeat", {
+                    "worker_id": worker_id,
+                    "gpu_info": gpu_info,
+                    "dataset": dataset,
+                    "shard_name": shard_name,
+                    "tokens_done": tokens_done,
+                    "tok_per_sec": round(tps, 1),
+                    "avg_k": round(avg_k, 2),
+                })
+            except Exception as e:
+                print(f"  [Heartbeat Warning] {e}", flush=True)
+            last_hb = now
+
+    try:
+        for item in iter_windows(in_path, tokenizer, seq_len, stride):
+            L = len(item[2])
+            if batch_items and (batch_tok_acc + L > batch_tokens):
+                _run_batch()
+            batch_items.append(item)
+            batch_tok_acc += L
+
+        _run_batch()
+        _flush_rows()
+    finally:
+        writer.close()
+
+    os.replace(tmp_out, out_path)
+    dt = max(time.perf_counter() - t0, 1e-6)
+    avg_k = k_sum / max(tokens_done, 1)
+    print(
+        f"✓ Finished {dataset}/{shard_name}: {tokens_done:,} toks in {dt:.1f}s "
+        f"({tokens_done / dt:,.0f} tok/s, avg_k={avg_k:.1f})",
+        flush=True,
+    )
+    return tokens_done, avg_k
+
+
+def main() -> None:
+    if not torch.cuda.is_available():
+        print("Error: CUDA GPU is required.", file=sys.stderr)
+        sys.exit(1)
+
+    scratch = Path(SCRATCH_DIR)
+    scratch.mkdir(parents=True, exist_ok=True)
+
+    gpu_name, vram_gb, batch_tokens, logit_chunk = auto_tune_vram()
+    worker_id = socket.gethostname()
+    gpu_info = f"{gpu_name} ({vram_gb:.1f} GB)"
+
+    print(f"Loading Qwen teacher (eager BF16, sdpa, strict offline) from: {MODEL_PATH}", flush=True)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, local_files_only=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        MODEL_PATH,
+        torch_dtype=torch.bfloat16,
+        attn_implementation="sdpa",
+        local_files_only=True,
+    ).to("cuda")
+    model.eval()
+    print(f"✓ Loaded {type(model).__name__} on {gpu_name}", flush=True)
+
+    print(f"Worker ID        : {worker_id} ({gpu_info})")
+    print(f"Server           : {SERVER_URL}")
+    print(f"Dataset          : {ACTIVE_DATASET}")
+    print(f"Storage Mode     : REMOTE HTTPS PUSH ({scratch})")
+    print(f"Auto Batch/Chunk : {batch_tokens} / {logit_chunk}\n", flush=True)
+
+    upload_thread: Optional[threading.Thread] = None
+
+    try:
+        while True:
+            try:
+                resp = api_post("/api/distil/claim", {
+                    "worker_id": worker_id,
+                    "gpu_info": gpu_info,
+                    "dataset": ACTIVE_DATASET,
+                })
+            except Exception as e:
+                print(f"[Claim Error] {e}. Retrying in 15s...", flush=True)
+                time.sleep(15)
+                continue
+
+            job = resp.get("job")
+            if not job:
+                print("No pending shards left. Waiting 60s...", flush=True)
+                time.sleep(60)
+                continue
+
+            dataset = job["dataset"]
+            shard_name = job["shard_name"]
+            seq_len = int(job["seq_len"])
+            stride = int(job["stride"])
+
+            print(f"▶ Claimed {dataset}/{shard_name} (win={seq_len}/{stride})", flush=True)
+            in_path = scratch / f"{dataset}__{shard_name}"
+            base_name = os.path.splitext(shard_name)[0]
+            out_path = scratch / f"{dataset}__{base_name}_p99_k{MAX_K}.parquet"
+
+            if not in_path.is_file():
+                if not download_shard(dataset, shard_name, in_path):
+                    print("Failed to download input shard. Retrying in 30s...", flush=True)
+                    time.sleep(30)
+                    continue
+
+            tokens_done, avg_k = process_shard(
+                model=model,
+                tokenizer=tokenizer,
+                worker_id=worker_id,
+                gpu_info=gpu_info,
+                dataset=dataset,
+                shard_name=shard_name,
+                seq_len=seq_len,
+                stride=stride,
+                batch_tokens=batch_tokens,
+                logit_chunk=logit_chunk,
+                in_path=in_path,
+                out_path=out_path,
+            )
+
+            # Wait for any previous background upload before starting the next
+            if upload_thread is not None and upload_thread.is_alive():
+                upload_thread.join()
+
+            upload_thread = threading.Thread(
+                target=upload_shard,
+                args=(dataset, shard_name, worker_id, out_path, in_path, tokens_done, avg_k),
+                daemon=False,
+            )
+            upload_thread.start()
+
+    except KeyboardInterrupt:
+        print("\nInterrupted. Waiting for any active upload to finish...", flush=True)
+        if upload_thread is not None and upload_thread.is_alive():
+            upload_thread.join()
+        print("Clean exit.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
