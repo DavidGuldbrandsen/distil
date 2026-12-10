@@ -7,7 +7,8 @@ import ssl
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Dict
 from urllib.parse import parse_qs, urlparse
@@ -19,6 +20,7 @@ DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 9012
 DEFAULT_CERT = "fullchain.pem"
 DEFAULT_KEY = "privkey.pem"
+MAX_WORKERS = 16                 # Persistent worker threads for concurrent I/O
 
 QUEUE_FILE = Path(__file__).resolve().parent / "distil_jobs.json"
 LEASE_SECONDS = 30 * 60          # 30-minute lease (extended on every heartbeat)
@@ -79,10 +81,14 @@ def _atomic_save(data: Dict[str, Any]) -> None:
 def _init_default_state() -> Dict[str, Any]:
     datasets: Dict[str, Any] = {}
     for name, cfg in DATASETS_CONFIG.items():
-        shards = {}
-        for i in range(cfg["shard_count"]):
-            shard_name = f"shard_{i:05d}.parquet"
-            shards[shard_name] = {
+        in_dir = cfg.get("input_dir", "")
+        if os.path.isdir(in_dir):
+            shard_names = sorted(f for f in os.listdir(in_dir) if f.endswith(".parquet"))
+        else:
+            shard_names = [f"shard_{i:05d}.parquet" for i in range(cfg["shard_count"])]
+
+        shards = {
+            shard_name: {
                 "status": "pending",
                 "worker_id": None,
                 "gpu_info": None,
@@ -95,6 +101,8 @@ def _init_default_state() -> Dict[str, Any]:
                 "avg_k": 0.0,
                 "size_bytes": 0,
             }
+            for shard_name in shard_names
+        }
         datasets[name] = {
             "seq_len": cfg["seq_len"],
             "stride": cfg["stride"],
@@ -719,6 +727,47 @@ class DistilHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": str(e)})
 
 
+class PooledHTTPSServer(HTTPServer):
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address,
+        RequestHandlerClass,
+        ssl_context: ssl.SSLContext,
+        max_workers: int = MAX_WORKERS,
+    ):
+        self.ssl_context = ssl_context
+        self._pool = ThreadPoolExecutor(max_workers=max_workers)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        self._pool.submit(self._handle_connection, request, client_address)
+
+    def _handle_connection(self, request, client_address):
+        ssl_sock = None
+        try:
+            request.settimeout(5.0)
+            ssl_sock = self.ssl_context.wrap_socket(request, server_side=True)
+            ssl_sock.settimeout(120.0)
+            self.finish_request(ssl_sock, client_address)
+        except (ssl.SSLError, TimeoutError, ConnectionError, OSError):
+            pass
+        except Exception:
+            self.handle_error(ssl_sock or request, client_address)
+        finally:
+            for s in (ssl_sock, request):
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+
+    def server_close(self):
+        self._pool.shutdown(wait=False)
+        super().server_close()
+
+
 def main() -> None:
     global _ACTIVE_API_KEY
     _disable_windows_quickedit()
@@ -730,6 +779,7 @@ def main() -> None:
     parser.add_argument("--cert", default=str(script_dir / DEFAULT_CERT))
     parser.add_argument("--key", default=str(script_dir / DEFAULT_KEY))
     parser.add_argument("--api-key", default=DISTIL_API_KEY, help="Optional X-Distil-Key shared secret")
+    parser.add_argument("--workers", type=int, default=MAX_WORKERS, help="Thread pool size")
     args = parser.parse_args()
 
     _ACTIVE_API_KEY = args.api_key
@@ -747,12 +797,17 @@ def main() -> None:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certfile=args.cert, keyfile=args.key)
 
-    server = ThreadingHTTPServer((args.host, args.port), DistilHandler)
-    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server = PooledHTTPSServer(
+        (args.host, args.port),
+        DistilHandler,
+        context,
+        max_workers=args.workers,
+    )
 
     print(f"Distillation HTTPS Server : https://{args.host}:{args.port}/")
     print(f"Queue file                : {QUEUE_FILE}")
     print(f"SSL cert                  : {args.cert}")
+    print(f"Worker thread pool        : {args.workers}")
     print(f"API key protection        : {'ENABLED' if _ACTIVE_API_KEY else 'disabled'}")
 
     try:
