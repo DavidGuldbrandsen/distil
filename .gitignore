@@ -1,0 +1,18 @@
+.venv/
+env
+__pycache__/
+*.pyc
+dev-ignore/
+report.md
+eval_bundle/
+bundles/
+.vs
+out/
+*.pem
+*.so
+# Secrets
+.env
+
+# Local setup
+CLAUDE.md
+wandb/
