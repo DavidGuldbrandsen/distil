@@ -112,6 +112,7 @@ def _init_db() -> None:
             shard_name TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
             worker_id TEXT,
+            worker_version TEXT,
             gpu_info TEXT,
             claimed_at REAL,
             lease_until REAL,
@@ -127,11 +128,14 @@ def _init_db() -> None:
         );
     """)
 
-    # Seamless schema upgrade for existing distil_jobs.db
+    # Seamless schema upgrades for existing distil_jobs.db
     existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(shards)").fetchall()}
     if "eta_sec" not in existing_cols:
         conn.execute("ALTER TABLE shards ADD COLUMN eta_sec REAL;")
         log("[Migration] Added eta_sec column to shards table")
+    if "worker_version" not in existing_cols:
+        conn.execute("ALTER TABLE shards ADD COLUMN worker_version TEXT;")
+        log("[Migration] Added worker_version column to shards table")
 
     # Seed datasets & shards from DATASETS_CONFIG
     for name, cfg in DATASETS_CONFIG.items():
@@ -294,7 +298,6 @@ def get_status() -> Dict[str, Any]:
         r["name"]: {"seq_len": r["seq_len"], "stride": r["stride"], "shards": {}}
         for r in ds_rows
     }
-    uploading_by_worker: Dict[str, list[str]] = {}
     worker_map: Dict[str, Dict[str, Any]] = {}
 
     for r in shard_rows:
@@ -305,44 +308,24 @@ def get_status() -> Dict[str, Any]:
             datasets[ds_name]["shards"][shard_name] = s
 
         wid = s.get("worker_id")
-        if s["status"] == "uploading" and wid:
-            uploading_by_worker.setdefault(wid, []).append(f"{ds_name}/{shard_name}")
-        elif s["status"] == "in_progress" and wid:
+        if s["status"] in ("in_progress", "uploading") and wid:
             last_seen = s.get("updated_at") or s.get("claimed_at") or now
+            is_up = (s["status"] == "uploading")
             worker_map[wid] = {
                 "worker_id": wid,
+                "worker_version": s.get("worker_version") or "-",
                 "gpu_info": s.get("gpu_info") or "",
                 "dataset": ds_name,
                 "shard_name": shard_name,
-                "state": "distilling",
-                "uploading": "",
+                "state": "uploading" if is_up else "distilling",
+                "uploading": f"{ds_name}/{shard_name}" if is_up else "",
                 "tokens_done": s.get("tokens_done", 0),
-                "tok_per_sec": s.get("tok_per_sec", 0.0),
+                "tok_per_sec": 0.0 if is_up else s.get("tok_per_sec", 0.0),
                 "avg_k": s.get("avg_k", 0.0),
-                "progress_pct": float(s.get("progress_pct", 0.0)),
-                "eta_sec": s.get("eta_sec"),
+                "progress_pct": 100.0 if is_up else float(s.get("progress_pct", 0.0)),
+                "eta_sec": None if is_up else s.get("eta_sec"),
                 "last_ping_sec": max(0, int(now - last_seen)),
                 "lease_left_sec": max(0, int((s.get("lease_until") or 0) - now)),
-            }
-
-    for wid, up_list in uploading_by_worker.items():
-        if wid in worker_map:
-            worker_map[wid]["uploading"] = ", ".join(up_list)
-        else:
-            worker_map[wid] = {
-                "worker_id": wid,
-                "gpu_info": "",
-                "dataset": "",
-                "shard_name": "",
-                "state": "uploading",
-                "uploading": ", ".join(up_list),
-                "tokens_done": 0,
-                "tok_per_sec": 0.0,
-                "avg_k": 0.0,
-                "progress_pct": 100.0,
-                "eta_sec": None,
-                "last_ping_sec": 0,
-                "lease_left_sec": 0,
             }
 
     summary = {}
@@ -380,9 +363,9 @@ def get_status() -> Dict[str, Any]:
 
 def claim_job(body: Dict[str, Any]) -> Dict[str, Any]:
     worker_id = str(body.get("worker_id") or "unknown_worker").strip()
+    worker_version = str(body.get("worker_version") or "").strip() or None
     gpu_info = str(body.get("gpu_info") or "").strip()
     dataset = str(body.get("dataset") or "").strip()
-    exclude_shard = str(body.get("exclude_shard") or "").strip()
     now = time.time()
 
     with _LOCK:
@@ -394,31 +377,26 @@ def claim_job(body: Dict[str, Any]) -> Dict[str, Any]:
             conn.commit()
             return {"job": None, "error": f"Unknown dataset: {dataset}"}
 
-        if exclude_shard:
-            conn.execute(
-                """
-                UPDATE shards
-                SET status='uploading', tok_per_sec=0.0, progress_pct=100.0,
-                    eta_sec=NULL, updated_at=?, lease_until=?
-                WHERE dataset=? AND shard_name=? AND status='in_progress' AND worker_id=?
-                """,
-                (now, now + LEASE_SECONDS, dataset, exclude_shard, worker_id),
-            )
-
+        # Resume an existing in_progress or uploading lease owned by this worker
         row = conn.execute(
             """
             SELECT shard_name FROM shards
-            WHERE dataset=? AND status='in_progress' AND worker_id=? AND shard_name != ?
+            WHERE dataset=? AND status IN ('in_progress', 'uploading') AND worker_id=?
             ORDER BY shard_name LIMIT 1
             """,
-            (dataset, worker_id, exclude_shard),
+            (dataset, worker_id),
         ).fetchone()
 
         if row:
             shard_name = row["shard_name"]
             conn.execute(
-                "UPDATE shards SET lease_until=?, updated_at=?, gpu_info=? WHERE dataset=? AND shard_name=?",
-                (now + LEASE_SECONDS, now, gpu_info, dataset, shard_name),
+                """
+                UPDATE shards
+                SET lease_until=?, updated_at=?, gpu_info=?,
+                    worker_version=COALESCE(?, worker_version)
+                WHERE dataset=? AND shard_name=?
+                """,
+                (now + LEASE_SECONDS, now, gpu_info, worker_version, dataset, shard_name),
             )
             conn.commit()
             return {
@@ -430,13 +408,14 @@ def claim_job(body: Dict[str, Any]) -> Dict[str, Any]:
                 }
             }
 
+        # Claim next pending shard
         row = conn.execute(
             """
             SELECT shard_name FROM shards
-            WHERE dataset=? AND status='pending' AND shard_name != ?
+            WHERE dataset=? AND status='pending'
             ORDER BY shard_name LIMIT 1
             """,
-            (dataset, exclude_shard),
+            (dataset,),
         ).fetchone()
 
         if row:
@@ -444,14 +423,15 @@ def claim_job(body: Dict[str, Any]) -> Dict[str, Any]:
             conn.execute(
                 """
                 UPDATE shards
-                SET status='in_progress', worker_id=?, gpu_info=?,
+                SET status='in_progress', worker_id=?, worker_version=?, gpu_info=?,
                     claimed_at=?, updated_at=?, lease_until=?, progress_pct=0.0, eta_sec=NULL
                 WHERE dataset=? AND shard_name=?
                 """,
-                (worker_id, gpu_info, now, now, now + LEASE_SECONDS, dataset, shard_name),
+                (worker_id, worker_version, gpu_info, now, now, now + LEASE_SECONDS, dataset, shard_name),
             )
             conn.commit()
-            log(f"[Claim] {worker_id} ({gpu_info}) -> {dataset}/{shard_name}")
+            ver_tag = f" v{worker_version}" if worker_version else ""
+            log(f"[Claim] {worker_id}{ver_tag} ({gpu_info}) -> {dataset}/{shard_name}")
             return {
                 "job": {
                     "dataset": dataset,
@@ -474,7 +454,7 @@ def heartbeat_job(body: Dict[str, Any]) -> Dict[str, Any]:
     with _LOCK:
         conn = _get_db()
         row = conn.execute(
-            "SELECT status, worker_id, gpu_info, tokens_done, tok_per_sec, avg_k, progress_pct, eta_sec "
+            "SELECT status, worker_id, worker_version, gpu_info, tokens_done, tok_per_sec, avg_k, progress_pct, eta_sec "
             "FROM shards WHERE dataset=? AND shard_name=?",
             (dataset, shard_name),
         ).fetchone()
@@ -484,6 +464,9 @@ def heartbeat_job(body: Dict[str, Any]) -> Dict[str, Any]:
         if row["status"] == "done":
             return {"ok": True, "already_done": True}
 
+        req_status = str(body.get("status") or "in_progress").strip()
+        new_status = "uploading" if req_status == "uploading" else "in_progress"
+
         if "eta_sec" in body:
             eta_val = float(body["eta_sec"]) if body["eta_sec"] is not None else None
         else:
@@ -492,8 +475,9 @@ def heartbeat_job(body: Dict[str, Any]) -> Dict[str, Any]:
         conn.execute(
             """
             UPDATE shards
-            SET status='in_progress',
+            SET status=?,
                 worker_id=?,
+                worker_version=?,
                 gpu_info=?,
                 tokens_done=?,
                 tok_per_sec=?,
@@ -505,7 +489,9 @@ def heartbeat_job(body: Dict[str, Any]) -> Dict[str, Any]:
             WHERE dataset=? AND shard_name=?
             """,
             (
+                new_status,
                 worker_id or row["worker_id"],
+                str(body["worker_version"]) if "worker_version" in body else row["worker_version"],
                 str(body["gpu_info"]) if "gpu_info" in body else row["gpu_info"],
                 int(body["tokens_done"]) if "tokens_done" in body else row["tokens_done"],
                 float(body["tok_per_sec"]) if "tok_per_sec" in body else row["tok_per_sec"],
@@ -638,8 +624,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <h2>Active Workers</h2>
   <table>
-    <thead><tr><th>Worker</th><th>GPU</th><th>Dataset / Shard</th><th>Progress</th><th>ETA</th><th>Tokens</th><th>Speed</th><th>Avg K</th><th>Last Ping</th><th>Uploading</th></tr></thead>
-    <tbody id="workers-body"><tr><td colspan="10">No active workers</td></tr></tbody>
+    <thead><tr><th>Worker</th><th>Version</th><th>GPU</th><th>Dataset / Shard</th><th>Progress</th><th>ETA</th><th>Tokens</th><th>Speed</th><th>Avg K</th><th>Last Ping</th><th>State</th></tr></thead>
+    <tbody id="workers-body"><tr><td colspan="11">No active workers</td></tr></tbody>
   </table>
 
   <h2>Shards</h2>
@@ -766,19 +752,20 @@ async function refresh() {
 
     const wBody = document.getElementById("workers-body");
     if (data.active_workers.length === 0) {
-      wBody.innerHTML = '<tr><td colspan="10">No active workers</td></tr>';
+      wBody.innerHTML = '<tr><td colspan="11">No active workers</td></tr>';
     } else {
       wBody.innerHTML = data.active_workers.map(w => `<tr>
         <td>${w.worker_id}</td>
+        <td>${w.worker_version}</td>
         <td>${w.gpu_info || "-"}</td>
-        <td>${w.shard_name ? `${w.dataset}/${w.shard_name}` : `<span class="badge uploading">uploading</span>`}</td>
+        <td>${w.dataset}/${w.shard_name}</td>
         <td>${fmtProg(w.progress_pct, w.state === "uploading" ? "uploading" : "in_progress")}</td>
         <td>${fmtEta(w.eta_sec)}</td>
         <td>${fmtNum(w.tokens_done)}</td>
         <td>${w.tok_per_sec ? fmtNum(Math.round(w.tok_per_sec)) + " tok/s" : "-"}</td>
         <td>${w.avg_k ? w.avg_k.toFixed(1) : "-"}</td>
         <td>${fmtPing(w.last_ping_sec)}</td>
-        <td>${w.uploading ? `<span class="badge uploading">${w.uploading}</span>` : "-"}</td>
+        <td><span class="badge ${w.state === "uploading" ? "uploading" : "in_progress"}">${w.state}</span></td>
       </tr>`).join("");
     }
 

@@ -24,6 +24,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 # ==============================================================================
 # CONFIGURATION
 # ==============================================================================
+DISTIL_VERSION = "1.0.0"
+
 SERVER_URL = "https://sg.otiumcode.com:9012"
 ACTIVE_DATASET = "danish_dynaword"
 DISTIL_API_KEY = ""
@@ -38,6 +40,7 @@ MAX_K = 64
 CUM_PROB_TARGET = 0.99
 
 HEARTBEAT_INTERVAL_SEC = 30.0
+UPLOAD_HEARTBEAT_SEC = 60.0           # Keep lease alive during long uploads
 CHECKPOINT_INTERVAL_SEC = 3600.0      # Save checkpoint at least every 60 minutes
 CHECKPOINT_INTERVAL_PCT = 10.0        # Save checkpoint at least every 10% progress
 FLUSH_ROWS = 256
@@ -97,6 +100,7 @@ def _build_schema_with_metadata(
 ) -> pa.Schema:
     """Attaches provenance metadata to the Parquet footer without altering any columns."""
     meta = {
+        b"distil_version": DISTIL_VERSION.encode("utf-8"),
         b"distil_worker_id": worker_id.encode("utf-8"),
         b"distil_gpu_info": gpu_info.encode("utf-8"),
         b"distil_inference_mode": inference_mode.encode("utf-8"),
@@ -226,10 +230,12 @@ def upload_shard(
     dataset: str,
     shard_name: str,
     worker_id: str,
+    gpu_info: str,
     out_path: Path,
     tokens_done: int,
     avg_k: float,
-) -> None:
+) -> bool:
+    """Uploads a completed shard synchronously while keeping its server lease alive."""
     parsed = urllib.parse.urlparse(SERVER_URL)
     host = parsed.hostname or "localhost"
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -243,61 +249,92 @@ def upload_shard(
     req_path = f"/api/distil/upload?{qs}"
     file_size = out_path.stat().st_size
 
-    for attempt in range(1, UPLOAD_MAX_RETRIES + 1):
-        conn = None
-        try:
-            t0 = time.perf_counter()
-            if parsed.scheme == "https":
-                conn = http.client.HTTPSConnection(host, port, timeout=180, context=_make_ssl_context())
-            else:
-                conn = http.client.HTTPConnection(host, port, timeout=180)
+    stop_hb = threading.Event()
 
-            headers = {
-                "Content-Type": "application/octet-stream",
-                "Content-Length": str(file_size),
-            }
-            if DISTIL_API_KEY:
-                headers["X-Distil-Key"] = DISTIL_API_KEY
+    def _upload_hb_loop() -> None:
+        while not stop_hb.is_set():
+            try:
+                api_post("/api/distil/heartbeat", {
+                    "worker_id": worker_id,
+                    "worker_version": DISTIL_VERSION,
+                    "gpu_info": gpu_info,
+                    "dataset": dataset,
+                    "shard_name": shard_name,
+                    "status": "uploading",
+                    "tokens_done": tokens_done,
+                    "tok_per_sec": 0.0,
+                    "avg_k": round(avg_k, 2),
+                    "progress_pct": 100.0,
+                    "eta_sec": None,
+                }, timeout=5.0)
+            except Exception as e:
+                log(f"  [Upload Heartbeat Warning] {e}")
+            stop_hb.wait(UPLOAD_HEARTBEAT_SEC)
 
-            conn.putrequest("PUT", req_path)
-            for k, v in headers.items():
-                conn.putheader(k, v)
-            conn.endheaders()
+    hb_t = threading.Thread(target=_upload_hb_loop, daemon=True)
+    hb_t.start()
 
-            with open(out_path, "rb") as f:
-                while True:
-                    chunk = f.read(STREAM_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    conn.send(chunk)
+    try:
+        log(f"[Upload Start] {dataset}/{shard_name} ({file_size / (1024**3):.2f} GB)")
+        for attempt in range(1, UPLOAD_MAX_RETRIES + 1):
+            conn = None
+            try:
+                t0 = time.perf_counter()
+                if parsed.scheme == "https":
+                    conn = http.client.HTTPSConnection(host, port, timeout=180, context=_make_ssl_context())
+                else:
+                    conn = http.client.HTTPConnection(host, port, timeout=180)
 
-            resp = conn.getresponse()
-            body = resp.read().decode("utf-8", errors="replace")
-            if resp.status == 200:
-                dt = max(time.perf_counter() - t0, 1e-6)
-                mbps = (file_size / (1024 ** 2)) / dt
-                log(
-                    f"[Upload Done] {dataset}/{shard_name} "
-                    f"({file_size / (1024**3):.2f} GB @ {mbps:.1f} MB/s)"
-                )
-                if out_path.exists():
+                headers = {
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(file_size),
+                }
+                if DISTIL_API_KEY:
+                    headers["X-Distil-Key"] = DISTIL_API_KEY
+
+                conn.putrequest("PUT", req_path)
+                for k, v in headers.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
+
+                with open(out_path, "rb") as f:
+                    while True:
+                        chunk = f.read(STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        conn.send(chunk)
+
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8", errors="replace")
+                if resp.status == 200:
+                    dt = max(time.perf_counter() - t0, 1e-6)
+                    mbps = (file_size / (1024 ** 2)) / dt
+                    log(
+                        f"[Upload Done] {dataset}/{shard_name} "
+                        f"({file_size / (1024**3):.2f} GB @ {mbps:.1f} MB/s)"
+                    )
+                    if out_path.exists():
+                        try:
+                            out_path.unlink()
+                        except OSError:
+                            pass
+                    return True
+                raise RuntimeError(f"HTTP {resp.status}: {body}")
+            except Exception as e:
+                log(f"[Upload Retry {attempt}/{UPLOAD_MAX_RETRIES}] {dataset}/{shard_name}: {e}")
+                time.sleep(min(10 * attempt, 30))
+            finally:
+                if conn is not None:
                     try:
-                        out_path.unlink()
-                    except OSError:
+                        conn.close()
+                    except Exception:
                         pass
-                return
-            raise RuntimeError(f"HTTP {resp.status}: {body}")
-        except Exception as e:
-            log(f"[Upload Retry {attempt}/{UPLOAD_MAX_RETRIES}] {dataset}/{shard_name}: {e}")
-            time.sleep(min(10 * attempt, 30))
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
 
-    log(f"[Upload FAILED] {dataset}/{shard_name} kept at {out_path}")
+        log(f"[Upload FAILED] {dataset}/{shard_name} kept at {out_path}")
+        return False
+    finally:
+        stop_hb.set()
+        hb_t.join(timeout=2.0)
 
 
 def pack_18bit(ids: np.ndarray) -> bytes:
@@ -334,6 +371,16 @@ def _get_total_text_bytes(in_path: Path) -> int:
         ),
         1,
     )
+
+
+def _read_existing_output_tokens(out_path: Path) -> int:
+    """Reads total token count from an already-completed local output Parquet."""
+    try:
+        pf = pq.ParquetFile(out_path)
+        tbl = pf.read(columns=["num_tokens"])
+        return int(np.sum(tbl.column("num_tokens").to_numpy()))
+    except Exception:
+        return 0
 
 
 def _merge_part_files(part_paths: List[Path], out_path: Path, schema: pa.Schema) -> None:
@@ -683,9 +730,11 @@ def process_shard_standard(
             if hb_thread is None or not hb_thread.is_alive():
                 payload = {
                     "worker_id": worker_id,
+                    "worker_version": DISTIL_VERSION,
                     "gpu_info": gpu_info,
                     "dataset": dataset,
                     "shard_name": shard_name,
+                    "status": "in_progress",
                     "tokens_done": tokens_done,
                     "tok_per_sec": round(tps, 1),
                     "avg_k": round(avg_k, 2),
@@ -1205,9 +1254,11 @@ def process_shard_5090(
                     if hb_thread is None or not hb_thread.is_alive():
                         payload = {
                             "worker_id": worker_id,
+                            "worker_version": DISTIL_VERSION,
                             "gpu_info": gpu_info,
                             "dataset": dataset,
                             "shard_name": shard_name,
+                            "status": "in_progress",
                             "tokens_done": stats["tokens_done"],
                             "tok_per_sec": round(tps, 1),
                             "avg_k": round(avg_k, 2),
@@ -1314,6 +1365,7 @@ def main() -> None:
         if is_5090
         else "Standard (RTX 6000 / 4090 / default)"
     )
+    log(f"Distil Version   : {DISTIL_VERSION}")
     log(f"Worker ID        : {worker_id} ({gpu_info})")
     log(f"Inference Mode   : {mode_label}")
     log(f"Server           : {SERVER_URL}")
@@ -1324,18 +1376,14 @@ def main() -> None:
 
     process_fn = process_shard_5090 if is_5090 else process_shard_standard
 
-    upload_thread: Optional[threading.Thread] = None
-    uploading_shard: Optional[str] = None
-
     try:
         while True:
-            active_upload = uploading_shard if (upload_thread is not None and upload_thread.is_alive()) else None
             try:
                 resp = api_post("/api/distil/claim", {
                     "worker_id": worker_id,
+                    "worker_version": DISTIL_VERSION,
                     "gpu_info": gpu_info,
                     "dataset": ACTIVE_DATASET,
-                    "exclude_shard": active_upload or "",
                 })
             except Exception as e:
                 log(f"[Claim Error] {e}. Retrying in 15s...")
@@ -1358,50 +1406,48 @@ def main() -> None:
             base_name = os.path.splitext(shard_name)[0]
             out_path = scratch / f"{dataset}__{base_name}_p99_k{MAX_K}.parquet"
 
-            if not in_path.is_file():
-                if not download_shard(dataset, shard_name, in_path):
-                    log("Failed to download input shard. Retrying in 30s...")
-                    time.sleep(30)
-                    continue
+            if out_path.is_file() and out_path.stat().st_size > 0:
+                tokens_done = _read_existing_output_tokens(out_path)
+                avg_k = 0.0
+                log(
+                    f"[Resume Upload] Found completed {out_path.name} "
+                    f"({out_path.stat().st_size / (1024**3):.2f} GB, {tokens_done:,} toks) — skipping distillation"
+                )
+            else:
+                if not in_path.is_file():
+                    if not download_shard(dataset, shard_name, in_path):
+                        log("Failed to download input shard. Retrying in 30s...")
+                        time.sleep(30)
+                        continue
 
-            tokens_done, avg_k = process_fn(
-                model=model,
-                tokenizer=tokenizer,
-                worker_id=worker_id,
-                gpu_info=gpu_info,
-                dataset=dataset,
-                shard_name=shard_name,
-                seq_len=seq_len,
-                stride=stride,
-                batch_tokens=batch_tokens,
-                logit_chunk=logit_chunk,
-                in_path=in_path,
-                out_path=out_path,
-            )
+                tokens_done, avg_k = process_fn(
+                    model=model,
+                    tokenizer=tokenizer,
+                    worker_id=worker_id,
+                    gpu_info=gpu_info,
+                    dataset=dataset,
+                    shard_name=shard_name,
+                    seq_len=seq_len,
+                    stride=stride,
+                    batch_tokens=batch_tokens,
+                    logit_chunk=logit_chunk,
+                    in_path=in_path,
+                    out_path=out_path,
+                )
 
-            # Free input shard immediately to minimize scratch disk usage
-            if in_path.exists():
-                try:
-                    in_path.unlink()
-                except OSError:
-                    pass
+                # Free input shard immediately to minimize scratch disk usage
+                if in_path.exists():
+                    try:
+                        in_path.unlink()
+                    except OSError:
+                        pass
 
-            # Wait for any previous background upload before starting the next
-            if upload_thread is not None and upload_thread.is_alive():
-                upload_thread.join()
-
-            uploading_shard = shard_name
-            upload_thread = threading.Thread(
-                target=upload_shard,
-                args=(dataset, shard_name, worker_id, out_path, tokens_done, avg_k),
-                daemon=False,
-            )
-            upload_thread.start()
+            # Upload synchronously with lease heartbeats before claiming the next shard
+            if not upload_shard(dataset, shard_name, worker_id, gpu_info, out_path, tokens_done, avg_k):
+                log("Upload failed after retries. Waiting 60s before retrying...")
+                time.sleep(60)
 
     except KeyboardInterrupt:
-        log("Interrupted. Waiting for any active upload to finish...")
-        if upload_thread is not None and upload_thread.is_alive():
-            upload_thread.join()
         log("Clean exit.")
 
 
