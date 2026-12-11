@@ -12,6 +12,7 @@ out/
 *.so
 
 # Runtime queue state
+distil_jobs*
 distil_jobs.json
 distil_jobs.json.tmp
 # Secrets

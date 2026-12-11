@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import ssl
 import sys
 import threading
@@ -22,7 +23,8 @@ DEFAULT_CERT = "fullchain.pem"
 DEFAULT_KEY = "privkey.pem"
 MAX_WORKERS = 16                 # Persistent worker threads for concurrent I/O
 
-QUEUE_FILE = Path(__file__).resolve().parent / "distil_jobs.json"
+DB_FILE = Path(__file__).resolve().parent / "distil_jobs.db"
+LEGACY_JSON_FILE = Path(__file__).resolve().parent / "distil_jobs.json"
 LEASE_SECONDS = 30 * 60          # 30-minute lease (extended on every heartbeat)
 DISTIL_API_KEY = ""              # Optional shared secret (or pass --api-key)
 STREAM_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MB streaming chunks
@@ -55,6 +57,19 @@ DATASETS_CONFIG = {
 
 _LOCK = threading.Lock()
 _ACTIVE_API_KEY = DISTIL_API_KEY
+_DB_CONN: sqlite3.Connection | None = None
+_DISCONNECT_ERRORS = (
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    ssl.SSLError,
+    OSError,
+)
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
 
 
 def _disable_windows_quickedit() -> None:
@@ -71,71 +86,131 @@ def _disable_windows_quickedit() -> None:
         pass
 
 
-def _atomic_save(data: Dict[str, Any]) -> None:
-    tmp_path = QUEUE_FILE.with_suffix(".json.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp_path, QUEUE_FILE)
+def _get_db() -> sqlite3.Connection:
+    global _DB_CONN
+    if _DB_CONN is None:
+        conn = sqlite3.connect(str(DB_FILE), check_same_thread=False, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        _DB_CONN = conn
+    return _DB_CONN
 
 
-def _init_default_state() -> Dict[str, Any]:
-    datasets: Dict[str, Any] = {}
+def _init_db() -> None:
+    db_existed = DB_FILE.is_file()
+    conn = _get_db()
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS datasets (
+            name TEXT PRIMARY KEY,
+            seq_len INTEGER NOT NULL,
+            stride INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS shards (
+            dataset TEXT NOT NULL,
+            shard_name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            worker_id TEXT,
+            gpu_info TEXT,
+            claimed_at REAL,
+            lease_until REAL,
+            updated_at REAL,
+            completed_at REAL,
+            tokens_done INTEGER NOT NULL DEFAULT 0,
+            tok_per_sec REAL NOT NULL DEFAULT 0.0,
+            avg_k REAL NOT NULL DEFAULT 0.0,
+            progress_pct REAL NOT NULL DEFAULT 0.0,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (dataset, shard_name)
+        );
+    """)
+
+    # Seed datasets & shards from DATASETS_CONFIG
     for name, cfg in DATASETS_CONFIG.items():
+        conn.execute(
+            "INSERT OR REPLACE INTO datasets (name, seq_len, stride) VALUES (?, ?, ?)",
+            (name, cfg["seq_len"], cfg["stride"]),
+        )
         in_dir = cfg.get("input_dir", "")
         if os.path.isdir(in_dir):
             shard_names = sorted(f for f in os.listdir(in_dir) if f.endswith(".parquet"))
         else:
             shard_names = [f"shard_{i:05d}.parquet" for i in range(cfg["shard_count"])]
+        for shard_name in shard_names:
+            conn.execute(
+                "INSERT OR IGNORE INTO shards (dataset, shard_name) VALUES (?, ?)",
+                (name, shard_name),
+            )
 
-        shards = {
-            shard_name: {
-                "status": "pending",
-                "worker_id": None,
-                "gpu_info": None,
-                "claimed_at": None,
-                "lease_until": None,
-                "updated_at": None,
-                "completed_at": None,
-                "tokens_done": 0,
-                "tok_per_sec": 0.0,
-                "avg_k": 0.0,
-                "progress_pct": 0.0,
-                "size_bytes": 0,
-            }
-            for shard_name in shard_names
-        }
-        datasets[name] = {
-            "seq_len": cfg["seq_len"],
-            "stride": cfg["stride"],
-            "shards": shards,
-        }
-    return {"updated_at": time.time(), "datasets": datasets}
+    # One-time migration from legacy distil_jobs.json if DB is brand new
+    if not db_existed and LEGACY_JSON_FILE.is_file():
+        try:
+            with open(LEGACY_JSON_FILE, "r", encoding="utf-8") as f:
+                legacy = json.load(f)
+            migrated = 0
+            for ds_name, ds in legacy.get("datasets", {}).items():
+                for shard_name, s in ds.get("shards", {}).items():
+                    conn.execute(
+                        """
+                        INSERT INTO shards (
+                            dataset, shard_name, status, worker_id, gpu_info,
+                            claimed_at, lease_until, updated_at, completed_at,
+                            tokens_done, tok_per_sec, avg_k, progress_pct, size_bytes
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(dataset, shard_name) DO UPDATE SET
+                            status=excluded.status,
+                            worker_id=excluded.worker_id,
+                            gpu_info=excluded.gpu_info,
+                            claimed_at=excluded.claimed_at,
+                            lease_until=excluded.lease_until,
+                            updated_at=excluded.updated_at,
+                            completed_at=excluded.completed_at,
+                            tokens_done=excluded.tokens_done,
+                            tok_per_sec=excluded.tok_per_sec,
+                            avg_k=excluded.avg_k,
+                            progress_pct=excluded.progress_pct,
+                            size_bytes=excluded.size_bytes
+                        """,
+                        (
+                            ds_name,
+                            shard_name,
+                            s.get("status", "pending"),
+                            s.get("worker_id"),
+                            s.get("gpu_info"),
+                            s.get("claimed_at"),
+                            s.get("lease_until"),
+                            s.get("updated_at"),
+                            s.get("completed_at"),
+                            int(s.get("tokens_done") or 0),
+                            float(s.get("tok_per_sec") or 0.0),
+                            float(s.get("avg_k") or 0.0),
+                            float(s.get("progress_pct") or (100.0 if s.get("status") == "done" else 0.0)),
+                            int(s.get("size_bytes") or 0),
+                        ),
+                    )
+                    migrated += 1
+            log(f"[Migration] Imported {migrated} shards from {LEGACY_JSON_FILE.name} into {DB_FILE.name}")
+        except Exception as e:
+            log(f"[Migration Warning] Could not import {LEGACY_JSON_FILE.name}: {e}")
+
+    conn.commit()
 
 
-def _load_state() -> Dict[str, Any]:
-    if not QUEUE_FILE.is_file():
-        state = _init_default_state()
-        _atomic_save(state)
-        return state
-    with open(QUEUE_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+def _expire_stale_leases(conn: sqlite3.Connection, now: float) -> None:
+    conn.execute(
+        """
+        UPDATE shards
+        SET status='pending', worker_id=NULL, lease_until=NULL,
+            tok_per_sec=0.0, progress_pct=0.0
+        WHERE status IN ('in_progress', 'uploading')
+          AND COALESCE(lease_until, 0) < ?
+        """,
+        (now,),
+    )
 
 
-def _expire_stale_leases(state: Dict[str, Any], now: float) -> bool:
-    changed = False
-    for ds in state.get("datasets", {}).values():
-        for s in ds.get("shards", {}).values():
-            if s.get("status") == "in_progress" and (s.get("lease_until") or 0) < now:
-                s["status"] = "pending"
-                s["worker_id"] = None
-                s["lease_until"] = None
-                s["tok_per_sec"] = 0.0
-                s["progress_pct"] = 0.0
-                changed = True
-    return changed
-
-
-def _sync_existing_outputs(state: Dict[str, Any]) -> bool:
+def _sync_existing_outputs() -> None:
     """Marks shards as 'done' on startup if their output parquet already exists on disk."""
     try:
         import numpy as np
@@ -144,101 +219,154 @@ def _sync_existing_outputs(state: Dict[str, Any]) -> bool:
         np = None
         pq = None
 
-    changed = False
     now = time.time()
-    for ds_name, cfg in DATASETS_CONFIG.items():
-        ds = state.get("datasets", {}).get(ds_name)
-        out_dir = cfg.get("output_dir", "")
-        if not ds or not out_dir or not os.path.isdir(out_dir):
-            continue
-
-        for shard_name, s in ds.get("shards", {}).items():
-            if s.get("status") == "done":
-                if s.get("progress_pct", 0.0) != 100.0:
-                    s["progress_pct"] = 100.0
-                    changed = True
+    with _LOCK:
+        conn = _get_db()
+        for ds_name, cfg in DATASETS_CONFIG.items():
+            out_dir = cfg.get("output_dir", "")
+            if not out_dir or not os.path.isdir(out_dir):
                 continue
-            base_name = os.path.splitext(shard_name)[0]
-            out_path = os.path.join(out_dir, f"{base_name}_p99_k{MAX_K}.parquet")
-            if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
-                s["status"] = "done"
-                s["worker_id"] = s.get("worker_id") or "local_disk"
-                s["size_bytes"] = os.path.getsize(out_path)
-                s["lease_until"] = None
-                s["tok_per_sec"] = 0.0
-                s["progress_pct"] = 100.0
-                s["updated_at"] = now
-                s["completed_at"] = s.get("completed_at") or os.path.getmtime(out_path)
-                if pq is not None and not s.get("tokens_done"):
-                    try:
-                        pf = pq.ParquetFile(out_path)
-                        s["tokens_done"] = int(
-                            np.sum(pf.read(columns=["num_tokens"]).column("num_tokens").to_numpy())
-                        )
-                    except Exception:
-                        pass
-                print(
-                    f"[Startup Sync] {ds_name}/{shard_name} already on disk -> done "
-                    f"({s['size_bytes'] / (1024**3):.2f} GB, {s['tokens_done']:,} toks)",
-                    flush=True,
-                )
-                changed = True
-    return changed
+
+            rows = conn.execute(
+                "SELECT shard_name, status, worker_id, tokens_done, completed_at FROM shards WHERE dataset=?",
+                (ds_name,),
+            ).fetchall()
+
+            for r in rows:
+                shard_name = r["shard_name"]
+                if r["status"] == "done":
+                    continue
+                base_name = os.path.splitext(shard_name)[0]
+                out_path = os.path.join(out_dir, f"{base_name}_p99_k{MAX_K}.parquet")
+                if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                    size_bytes = os.path.getsize(out_path)
+                    tokens_done = int(r["tokens_done"] or 0)
+                    if pq is not None and not tokens_done:
+                        try:
+                            pf = pq.ParquetFile(out_path)
+                            tokens_done = int(
+                                np.sum(pf.read(columns=["num_tokens"]).column("num_tokens").to_numpy())
+                            )
+                        except Exception:
+                            pass
+                    conn.execute(
+                        """
+                        UPDATE shards
+                        SET status='done',
+                            worker_id=COALESCE(worker_id, 'local_disk'),
+                            size_bytes=?,
+                            tokens_done=?,
+                            lease_until=NULL,
+                            tok_per_sec=0.0,
+                            progress_pct=100.0,
+                            updated_at=?,
+                            completed_at=COALESCE(completed_at, ?)
+                        WHERE dataset=? AND shard_name=?
+                        """,
+                        (size_bytes, tokens_done, now, os.path.getmtime(out_path), ds_name, shard_name),
+                    )
+                    log(
+                        f"[Startup Sync] {ds_name}/{shard_name} already on disk -> done "
+                        f"({size_bytes / (1024**3):.2f} GB, {tokens_done:,} toks)"
+                    )
+        conn.commit()
 
 
 def get_status() -> Dict[str, Any]:
     now = time.time()
     with _LOCK:
-        state = _load_state()
-        if _expire_stale_leases(state, now):
-            state["updated_at"] = now
-            _atomic_save(state)
+        conn = _get_db()
+        _expire_stale_leases(conn, now)
+        conn.commit()
 
-        summary = {}
-        active_workers = []
-        for ds_name, ds in state.get("datasets", {}).items():
-            shards = ds.get("shards", {})
-            done = sum(1 for s in shards.values() if s["status"] == "done")
-            in_prog = sum(1 for s in shards.values() if s["status"] == "in_progress")
-            pending = sum(1 for s in shards.values() if s["status"] == "pending")
-            tot_toks = sum(int(s.get("tokens_done", 0)) for s in shards.values())
-            tot_bytes = sum(int(s.get("size_bytes", 0)) for s in shards.values())
-            live_tps = sum(
-                float(s.get("tok_per_sec", 0.0))
-                for s in shards.values()
-                if s["status"] == "in_progress"
-            )
-            summary[ds_name] = {
-                "seq_len": ds.get("seq_len"),
-                "stride": ds.get("stride"),
-                "total": len(shards),
-                "done": done,
-                "in_progress": in_prog,
-                "pending": pending,
-                "tokens_done": tot_toks,
-                "size_gb": round(tot_bytes / (1024 ** 3), 2),
-                "live_tok_per_sec": round(live_tps, 1),
+        ds_rows = conn.execute("SELECT name, seq_len, stride FROM datasets ORDER BY name").fetchall()
+        shard_rows = conn.execute("SELECT * FROM shards ORDER BY dataset, shard_name").fetchall()
+
+    datasets: Dict[str, Any] = {
+        r["name"]: {"seq_len": r["seq_len"], "stride": r["stride"], "shards": {}}
+        for r in ds_rows
+    }
+    uploading_by_worker: Dict[str, list[str]] = {}
+    worker_map: Dict[str, Dict[str, Any]] = {}
+
+    for r in shard_rows:
+        ds_name = r["dataset"]
+        shard_name = r["shard_name"]
+        s = dict(r)
+        if ds_name in datasets:
+            datasets[ds_name]["shards"][shard_name] = s
+
+        wid = s.get("worker_id")
+        if s["status"] == "uploading" and wid:
+            uploading_by_worker.setdefault(wid, []).append(f"{ds_name}/{shard_name}")
+        elif s["status"] == "in_progress" and wid:
+            last_seen = s.get("updated_at") or s.get("claimed_at") or now
+            worker_map[wid] = {
+                "worker_id": wid,
+                "gpu_info": s.get("gpu_info") or "",
+                "dataset": ds_name,
+                "shard_name": shard_name,
+                "state": "distilling",
+                "uploading": "",
+                "tokens_done": s.get("tokens_done", 0),
+                "tok_per_sec": s.get("tok_per_sec", 0.0),
+                "avg_k": s.get("avg_k", 0.0),
+                "progress_pct": float(s.get("progress_pct", 0.0)),
+                "last_ping_sec": max(0, int(now - last_seen)),
+                "lease_left_sec": max(0, int((s.get("lease_until") or 0) - now)),
             }
-            for shard_name, s in shards.items():
-                if s["status"] == "in_progress":
-                    active_workers.append({
-                        "worker_id": s.get("worker_id"),
-                        "gpu_info": s.get("gpu_info") or "",
-                        "dataset": ds_name,
-                        "shard_name": shard_name,
-                        "tokens_done": s.get("tokens_done", 0),
-                        "tok_per_sec": s.get("tok_per_sec", 0.0),
-                        "avg_k": s.get("avg_k", 0.0),
-                        "progress_pct": float(s.get("progress_pct", 0.0)),
-                        "lease_left_sec": max(0, int((s.get("lease_until") or 0) - now)),
-                    })
 
-        return {
-            "server_time": now,
-            "summary": summary,
-            "active_workers": active_workers,
-            "datasets": state.get("datasets", {}),
+    # Attach background uploads to existing worker row, or show standalone if only uploading
+    for wid, up_list in uploading_by_worker.items():
+        if wid in worker_map:
+            worker_map[wid]["uploading"] = ", ".join(up_list)
+        else:
+            worker_map[wid] = {
+                "worker_id": wid,
+                "gpu_info": "",
+                "dataset": "",
+                "shard_name": "",
+                "state": "uploading",
+                "uploading": ", ".join(up_list),
+                "tokens_done": 0,
+                "tok_per_sec": 0.0,
+                "avg_k": 0.0,
+                "progress_pct": 100.0,
+                "last_ping_sec": 0,
+                "lease_left_sec": 0,
+            }
+
+    summary = {}
+    for ds_name, ds in datasets.items():
+        shards = ds["shards"]
+        done = sum(1 for s in shards.values() if s["status"] == "done")
+        in_prog = sum(1 for s in shards.values() if s["status"] in ("in_progress", "uploading"))
+        pending = sum(1 for s in shards.values() if s["status"] == "pending")
+        tot_toks = sum(int(s.get("tokens_done", 0)) for s in shards.values())
+        tot_bytes = sum(int(s.get("size_bytes", 0)) for s in shards.values())
+        live_tps = sum(
+            float(s.get("tok_per_sec", 0.0))
+            for s in shards.values()
+            if s["status"] == "in_progress"
+        )
+        summary[ds_name] = {
+            "seq_len": ds["seq_len"],
+            "stride": ds["stride"],
+            "total": len(shards),
+            "done": done,
+            "in_progress": in_prog,
+            "pending": pending,
+            "tokens_done": tot_toks,
+            "size_gb": round(tot_bytes / (1024 ** 3), 2),
+            "live_tok_per_sec": round(live_tps, 1),
         }
+
+    return {
+        "server_time": now,
+        "summary": summary,
+        "active_workers": sorted(worker_map.values(), key=lambda w: w["worker_id"]),
+        "datasets": datasets,
+    }
 
 
 def claim_job(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -249,55 +377,85 @@ def claim_job(body: Dict[str, Any]) -> Dict[str, Any]:
     now = time.time()
 
     with _LOCK:
-        state = _load_state()
-        _expire_stale_leases(state, now)
+        conn = _get_db()
+        _expire_stale_leases(conn, now)
 
-        ds = state.get("datasets", {}).get(dataset)
+        ds = conn.execute("SELECT seq_len, stride FROM datasets WHERE name=?", (dataset,)).fetchone()
         if not ds:
+            conn.commit()
             return {"job": None, "error": f"Unknown dataset: {dataset}"}
 
-        # Resume an existing lease for this worker, skipping any shard currently uploading
-        for shard_name, s in ds["shards"].items():
-            if shard_name == exclude_shard:
-                continue
-            if s["status"] == "in_progress" and s.get("worker_id") == worker_id:
-                s["lease_until"] = now + LEASE_SECONDS
-                s["updated_at"] = now
-                state["updated_at"] = now
-                _atomic_save(state)
-                return {
-                    "job": {
-                        "dataset": dataset,
-                        "shard_name": shard_name,
-                        "seq_len": ds["seq_len"],
-                        "stride": ds["stride"],
-                    }
+        # Mark the worker's currently uploading shard as 'uploading' so it won't show as a duplicate worker
+        if exclude_shard:
+            conn.execute(
+                """
+                UPDATE shards
+                SET status='uploading', tok_per_sec=0.0, progress_pct=100.0,
+                    updated_at=?, lease_until=?
+                WHERE dataset=? AND shard_name=? AND status='in_progress' AND worker_id=?
+                """,
+                (now, now + LEASE_SECONDS, dataset, exclude_shard, worker_id),
+            )
+
+        # Resume an existing in_progress lease for this worker (skipping exclude_shard)
+        row = conn.execute(
+            """
+            SELECT shard_name FROM shards
+            WHERE dataset=? AND status='in_progress' AND worker_id=? AND shard_name != ?
+            ORDER BY shard_name LIMIT 1
+            """,
+            (dataset, worker_id, exclude_shard),
+        ).fetchone()
+
+        if row:
+            shard_name = row["shard_name"]
+            conn.execute(
+                "UPDATE shards SET lease_until=?, updated_at=?, gpu_info=? WHERE dataset=? AND shard_name=?",
+                (now + LEASE_SECONDS, now, gpu_info, dataset, shard_name),
+            )
+            conn.commit()
+            return {
+                "job": {
+                    "dataset": dataset,
+                    "shard_name": shard_name,
+                    "seq_len": ds["seq_len"],
+                    "stride": ds["stride"],
                 }
+            }
 
         # Claim next pending shard
-        for shard_name, s in ds["shards"].items():
-            if shard_name == exclude_shard:
-                continue
-            if s["status"] == "pending":
-                s["status"] = "in_progress"
-                s["worker_id"] = worker_id
-                s["gpu_info"] = gpu_info
-                s["claimed_at"] = now
-                s["updated_at"] = now
-                s["lease_until"] = now + LEASE_SECONDS
-                s["progress_pct"] = 0.0
-                state["updated_at"] = now
-                _atomic_save(state)
-                print(f"[Claim] {worker_id} ({gpu_info}) -> {dataset}/{shard_name}", flush=True)
-                return {
-                    "job": {
-                        "dataset": dataset,
-                        "shard_name": shard_name,
-                        "seq_len": ds["seq_len"],
-                        "stride": ds["stride"],
-                    }
-                }
+        row = conn.execute(
+            """
+            SELECT shard_name FROM shards
+            WHERE dataset=? AND status='pending' AND shard_name != ?
+            ORDER BY shard_name LIMIT 1
+            """,
+            (dataset, exclude_shard),
+        ).fetchone()
 
+        if row:
+            shard_name = row["shard_name"]
+            conn.execute(
+                """
+                UPDATE shards
+                SET status='in_progress', worker_id=?, gpu_info=?,
+                    claimed_at=?, updated_at=?, lease_until=?, progress_pct=0.0
+                WHERE dataset=? AND shard_name=?
+                """,
+                (worker_id, gpu_info, now, now, now + LEASE_SECONDS, dataset, shard_name),
+            )
+            conn.commit()
+            log(f"[Claim] {worker_id} ({gpu_info}) -> {dataset}/{shard_name}")
+            return {
+                "job": {
+                    "dataset": dataset,
+                    "shard_name": shard_name,
+                    "seq_len": ds["seq_len"],
+                    "stride": ds["stride"],
+                }
+            }
+
+        conn.commit()
         return {"job": None}
 
 
@@ -308,32 +466,47 @@ def heartbeat_job(body: Dict[str, Any]) -> Dict[str, Any]:
     now = time.time()
 
     with _LOCK:
-        state = _load_state()
-        s = state.get("datasets", {}).get(dataset, {}).get("shards", {}).get(shard_name)
-        if not s:
+        conn = _get_db()
+        row = conn.execute(
+            "SELECT status, worker_id, gpu_info, tokens_done, tok_per_sec, avg_k, progress_pct "
+            "FROM shards WHERE dataset=? AND shard_name=?",
+            (dataset, shard_name),
+        ).fetchone()
+        if not row:
             return {"ok": False, "error": "Shard not found"}
 
-        # Never let a late heartbeat revert a completed shard back to in_progress
-        if s.get("status") == "done":
+        if row["status"] == "done":
             return {"ok": True, "already_done": True}
 
-        s["status"] = "in_progress"
-        s["worker_id"] = worker_id or s.get("worker_id")
-        if "gpu_info" in body:
-            s["gpu_info"] = str(body["gpu_info"])
-        if "tokens_done" in body:
-            s["tokens_done"] = int(body["tokens_done"])
-        if "tok_per_sec" in body:
-            s["tok_per_sec"] = float(body["tok_per_sec"])
-        if "avg_k" in body:
-            s["avg_k"] = float(body["avg_k"])
-        if "progress_pct" in body:
-            s["progress_pct"] = float(body["progress_pct"])
-        s["updated_at"] = now
-        s["lease_until"] = now + LEASE_SECONDS
-        state["updated_at"] = now
-        _atomic_save(state)
-        return {"ok": True, "lease_until": s["lease_until"]}
+        conn.execute(
+            """
+            UPDATE shards
+            SET status='in_progress',
+                worker_id=?,
+                gpu_info=?,
+                tokens_done=?,
+                tok_per_sec=?,
+                avg_k=?,
+                progress_pct=?,
+                updated_at=?,
+                lease_until=?
+            WHERE dataset=? AND shard_name=?
+            """,
+            (
+                worker_id or row["worker_id"],
+                str(body["gpu_info"]) if "gpu_info" in body else row["gpu_info"],
+                int(body["tokens_done"]) if "tokens_done" in body else row["tokens_done"],
+                float(body["tok_per_sec"]) if "tok_per_sec" in body else row["tok_per_sec"],
+                float(body["avg_k"]) if "avg_k" in body else row["avg_k"],
+                float(body["progress_pct"]) if "progress_pct" in body else row["progress_pct"],
+                now,
+                now + LEASE_SECONDS,
+                dataset,
+                shard_name,
+            ),
+        )
+        conn.commit()
+        return {"ok": True, "lease_until": now + LEASE_SECONDS}
 
 
 def complete_job(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -343,30 +516,39 @@ def complete_job(body: Dict[str, Any]) -> Dict[str, Any]:
     now = time.time()
 
     with _LOCK:
-        state = _load_state()
-        s = state.get("datasets", {}).get(dataset, {}).get("shards", {}).get(shard_name)
-        if not s:
+        conn = _get_db()
+        row = conn.execute(
+            "SELECT worker_id, tokens_done, size_bytes, avg_k FROM shards WHERE dataset=? AND shard_name=?",
+            (dataset, shard_name),
+        ).fetchone()
+        if not row:
             return {"ok": False, "error": "Shard not found"}
 
-        s["status"] = "done"
-        s["worker_id"] = worker_id or s.get("worker_id")
-        if "tokens_done" in body:
-            s["tokens_done"] = int(body["tokens_done"])
-        if "size_bytes" in body:
-            s["size_bytes"] = int(body["size_bytes"])
-        if "avg_k" in body:
-            s["avg_k"] = float(body["avg_k"])
-        s["tok_per_sec"] = 0.0
-        s["progress_pct"] = 100.0
-        s["lease_until"] = None
-        s["updated_at"] = now
-        s["completed_at"] = now
-        state["updated_at"] = now
-        _atomic_save(state)
-        print(
+        tokens_done = int(body["tokens_done"]) if "tokens_done" in body else row["tokens_done"]
+        size_bytes = int(body["size_bytes"]) if "size_bytes" in body else row["size_bytes"]
+        avg_k = float(body["avg_k"]) if "avg_k" in body else row["avg_k"]
+
+        conn.execute(
+            """
+            UPDATE shards
+            SET status='done',
+                worker_id=?,
+                tokens_done=?,
+                size_bytes=?,
+                avg_k=?,
+                tok_per_sec=0.0,
+                progress_pct=100.0,
+                lease_until=NULL,
+                updated_at=?,
+                completed_at=?
+            WHERE dataset=? AND shard_name=?
+            """,
+            (worker_id or row["worker_id"], tokens_done, size_bytes, avg_k, now, now, dataset, shard_name),
+        )
+        conn.commit()
+        log(
             f"[Done]  {worker_id} finished {dataset}/{shard_name} "
-            f"({s['tokens_done']:,} toks, {s['size_bytes'] / (1024**3):.2f} GB)",
-            flush=True,
+            f"({tokens_done:,} toks, {size_bytes / (1024**3):.2f} GB)"
         )
         return {"ok": True}
 
@@ -377,20 +559,20 @@ def reset_shard(body: Dict[str, Any]) -> Dict[str, Any]:
     now = time.time()
 
     with _LOCK:
-        state = _load_state()
-        s = state.get("datasets", {}).get(dataset, {}).get("shards", {}).get(shard_name)
-        if not s:
+        conn = _get_db()
+        cur = conn.execute(
+            """
+            UPDATE shards
+            SET status='pending', worker_id=NULL, lease_until=NULL,
+                tok_per_sec=0.0, progress_pct=0.0, updated_at=?
+            WHERE dataset=? AND shard_name=?
+            """,
+            (now, dataset, shard_name),
+        )
+        conn.commit()
+        if cur.rowcount == 0:
             return {"ok": False, "error": "Shard not found"}
-
-        s["status"] = "pending"
-        s["worker_id"] = None
-        s["lease_until"] = None
-        s["tok_per_sec"] = 0.0
-        s["progress_pct"] = 0.0
-        s["updated_at"] = now
-        state["updated_at"] = now
-        _atomic_save(state)
-        print(f"[Reset] {dataset}/{shard_name} -> pending", flush=True)
+        log(f"[Reset] {dataset}/{shard_name} -> pending")
         return {"ok": True}
 
 
@@ -401,8 +583,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <title>Distillation Job Monitor</title>
 <style>
   body { background:#121418; color:#dcdfe4; font-family:"Segoe UI",sans-serif; margin:0; padding:20px; }
-  h1 { margin:0 0 16px 0; font-size:22px; color:#e6e9ef; }
+  .header { display:flex; align-items:center; justify-content:space-between; margin-bottom:16px; }
+  h1 { margin:0; font-size:22px; color:#e6e9ef; }
   h2 { margin:24px 0 10px 0; font-size:16px; color:#abb2bf; }
+  .server-pill { display:inline-flex; align-items:center; gap:8px; padding:5px 12px; border-radius:20px; font-family:"Cascadia Code",Consolas,monospace; font-size:12px; font-weight:bold; background:#1b1f27; border:1px solid #2e3440; }
+  .dot { width:9px; height:9px; border-radius:50%; display:inline-block; }
+  .dot-ok { background:#98c379; box-shadow:0 0 6px #98c379; }
+  .dot-warn { background:#e5c07b; box-shadow:0 0 6px #e5c07b; }
+  .dot-err { background:#e06c75; box-shadow:0 0 6px #e06c75; }
   .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:14px; }
   .card { background:#1b1f27; border:1px solid #2e3440; border-radius:8px; padding:14px; }
   .card-title { font-weight:bold; font-size:15px; margin-bottom:6px; color:#61afef; }
@@ -412,6 +600,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .mini-bar-bg { flex:1; background:#101216; height:8px; border-radius:4px; overflow:hidden; }
   .mini-bar-fill { background:#61afef; height:100%; transition:width 0.3s; }
   .mini-bar-fill.done { background:#98c379; }
+  .mini-bar-fill.uploading { background:#c678dd; }
   .meta { font-family:"Cascadia Code",Consolas,monospace; font-size:12px; color:#abb2bf; line-height:1.6; }
   table { width:100%; border-collapse:collapse; background:#1b1f27; border:1px solid #2e3440; font-family:"Cascadia Code",Consolas,monospace; font-size:12px; }
   th, td { padding:7px 10px; border-bottom:1px solid #262b34; text-align:left; }
@@ -419,6 +608,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .badge { padding:2px 7px; border-radius:4px; font-weight:bold; font-size:11px; }
   .pending { background:#2c313c; color:#abb2bf; }
   .in_progress { background:#2b5b84; color:#ffffff; }
+  .uploading { background:#5c3a75; color:#e5c6ff; }
   .done { background:#1f4d2e; color:#98c379; }
   select, button { background:#242830; color:#e6e9ef; border:1px solid #3a404d; border-radius:4px; padding:4px 10px; cursor:pointer; }
   button:hover { background:#303642; }
@@ -426,13 +616,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Qwen3-8B Distillation Job Monitor</h1>
+  <div class="header">
+    <h1>Qwen3-8B Distillation Job Monitor</h1>
+    <div id="server-pill" class="server-pill"><span class="dot dot-warn"></span><span>Connecting...</span></div>
+  </div>
   <div id="summary" class="grid"></div>
 
   <h2>Active Workers</h2>
   <table>
-    <thead><tr><th>Worker</th><th>GPU</th><th>Dataset / Shard</th><th>Progress</th><th>Tokens</th><th>Speed</th><th>Avg K</th><th>Lease Left</th></tr></thead>
-    <tbody id="workers-body"><tr><td colspan="8">No active workers</td></tr></tbody>
+    <thead><tr><th>Worker</th><th>GPU</th><th>Dataset / Shard</th><th>Progress</th><th>Tokens</th><th>Speed</th><th>Avg K</th><th>Last Ping</th><th>Uploading</th></tr></thead>
+    <tbody id="workers-body"><tr><td colspan="9">No active workers</td></tr></tbody>
   </table>
 
   <h2>Shards</h2>
@@ -442,6 +635,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <select id="status-filter" onchange="renderShards()">
         <option value="all">All</option>
         <option value="in_progress">In Progress</option>
+        <option value="uploading">Uploading</option>
         <option value="pending">Pending</option>
         <option value="done">Done</option>
       </select>
@@ -455,16 +649,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
 <script>
 let LAST_DATA = null;
+let LAST_OK_TS = 0;
 
 function fmtNum(n) { return (n || 0).toLocaleString(); }
 function fmtBytes(b) { return b ? (b / (1024**3)).toFixed(2) + " GB" : "-"; }
 function fmtProg(pct, status) {
-  const p = Math.max(0, Math.min(100, status === "done" ? 100 : (pct || 0)));
-  const cls = status === "done" ? "mini-bar-fill done" : "mini-bar-fill";
+  const p = Math.max(0, Math.min(100, (status === "done" || status === "uploading") ? 100 : (pct || 0)));
+  const cls = status === "done" ? "mini-bar-fill done" : (status === "uploading" ? "mini-bar-fill uploading" : "mini-bar-fill");
   return `<div class="prog-wrap">
     <div class="mini-bar-bg"><div class="${cls}" style="width:${p.toFixed(1)}%"></div></div>
     <span>${p.toFixed(1)}%</span>
   </div>`;
+}
+function fmtPing(sec) {
+  const dot = sec < 60 ? "dot-ok" : (sec < 180 ? "dot-warn" : "dot-err");
+  const txt = sec < 60 ? `${sec}s ago` : `${Math.floor(sec/60)}m ${sec%60}s ago`;
+  return `<span class="dot ${dot}" style="margin-right:6px;"></span>${txt}`;
 }
 
 async function requeue(ds, shard) {
@@ -504,10 +704,18 @@ function renderShards() {
 }
 
 async function refresh() {
+  const pill = document.getElementById("server-pill");
   try {
-    const res = await fetch("/api/distil/status");
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    const res = await fetch("/api/distil/status", { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     LAST_DATA = data;
+    LAST_OK_TS = Date.now();
+
+    pill.innerHTML = `<span class="dot dot-ok"></span><span>Server Alive &bull; ${new Date().toLocaleTimeString()}</span>`;
 
     const sumEl = document.getElementById("summary");
     sumEl.innerHTML = Object.entries(data.summary).map(([name, s]) => {
@@ -535,24 +743,26 @@ async function refresh() {
 
     const wBody = document.getElementById("workers-body");
     if (data.active_workers.length === 0) {
-      wBody.innerHTML = '<tr><td colspan="8">No active workers</td></tr>';
+      wBody.innerHTML = '<tr><td colspan="9">No active workers</td></tr>';
     } else {
       wBody.innerHTML = data.active_workers.map(w => `<tr>
         <td>${w.worker_id}</td>
-        <td>${w.gpu_info}</td>
-        <td>${w.dataset}/${w.shard_name}</td>
-        <td>${fmtProg(w.progress_pct, "in_progress")}</td>
+        <td>${w.gpu_info || "-"}</td>
+        <td>${w.shard_name ? `${w.dataset}/${w.shard_name}` : `<span class="badge uploading">uploading</span>`}</td>
+        <td>${fmtProg(w.progress_pct, w.state === "uploading" ? "uploading" : "in_progress")}</td>
         <td>${fmtNum(w.tokens_done)}</td>
-        <td>${fmtNum(Math.round(w.tok_per_sec))} tok/s</td>
+        <td>${w.tok_per_sec ? fmtNum(Math.round(w.tok_per_sec)) + " tok/s" : "-"}</td>
         <td>${w.avg_k ? w.avg_k.toFixed(1) : "-"}</td>
-        <td>${Math.floor(w.lease_left_sec / 60)}m ${w.lease_left_sec % 60}s</td>
+        <td>${fmtPing(w.last_ping_sec)}</td>
+        <td>${w.uploading ? `<span class="badge uploading">${w.uploading}</span>` : "-"}</td>
       </tr>`).join("");
     }
 
     renderShards();
     document.getElementById("last-upd").textContent = "Updated: " + new Date().toLocaleTimeString();
   } catch (e) {
-    console.error(e);
+    const ago = LAST_OK_TS ? Math.floor((Date.now() - LAST_OK_TS) / 1000) : null;
+    pill.innerHTML = `<span class="dot dot-err"></span><span>Server Offline${ago !== null ? ` (${ago}s)` : ""}</span>`;
   }
 }
 
@@ -578,12 +788,15 @@ class DistilHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, code: int, data: Any) -> None:
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self._send_cors()
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.send_response(code)
+            self._send_cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except _DISCONNECT_ERRORS:
+            pass
 
     def _check_key(self) -> bool:
         if not _ACTIVE_API_KEY:
@@ -591,10 +804,13 @@ class DistilHandler(BaseHTTPRequestHandler):
         return self.headers.get("X-Distil-Key", "").strip() == _ACTIVE_API_KEY
 
     def do_OPTIONS(self) -> None:
-        self.send_response(204)
-        self._send_cors()
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        try:
+            self.send_response(204)
+            self._send_cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except _DISCONNECT_ERRORS:
+            pass
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -603,12 +819,15 @@ class DistilHandler(BaseHTTPRequestHandler):
 
         if path in ("/", "/distil"):
             content = DASHBOARD_HTML.encode("utf-8")
-            self.send_response(200)
-            self._send_cors()
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            self.wfile.write(content)
+            try:
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+            except _DISCONNECT_ERRORS:
+                pass
             return
 
         if path == "/api/distil/status":
@@ -632,18 +851,21 @@ class DistilHandler(BaseHTTPRequestHandler):
                 return
 
             fsize = os.path.getsize(fpath)
-            print(f"[Download] Serving {dataset}/{shard} ({fsize / (1024**2):.1f} MB)", flush=True)
-            self.send_response(200)
-            self._send_cors()
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(fsize))
-            self.end_headers()
-            with open(fpath, "rb") as f:
-                while True:
-                    chunk = f.read(STREAM_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
+            log(f"[Download] Serving {dataset}/{shard} ({fsize / (1024**2):.1f} MB)")
+            try:
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(fsize))
+                self.end_headers()
+                with open(fpath, "rb") as f:
+                    while True:
+                        chunk = f.read(STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except _DISCONNECT_ERRORS:
+                pass
             return
 
         if path == "/health":
@@ -661,7 +883,10 @@ class DistilHandler(BaseHTTPRequestHandler):
 
         length = int(self.headers.get("Content-Length", 0))
         try:
-            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            body = json.loads(raw.decode("utf-8"))
+        except _DISCONNECT_ERRORS:
+            return
         except Exception as e:
             self._send_json(400, {"error": f"Invalid JSON: {e}"})
             return
@@ -711,10 +936,9 @@ class DistilHandler(BaseHTTPRequestHandler):
         final_path = os.path.join(out_dir, f"{base_name}_p99_k{MAX_K}.parquet")
         tmp_path = final_path + f".{worker_id}.tmp"
 
-        print(
+        log(
             f"[Upload Start] {worker_id} -> {dataset}/{os.path.basename(final_path)} "
-            f"({content_length / (1024**3):.2f} GB)",
-            flush=True,
+            f"({content_length / (1024**3):.2f} GB)"
         )
 
         received = 0
@@ -736,13 +960,21 @@ class DistilHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": f"Incomplete upload: {received}/{content_length} bytes"})
                 return
 
-            os.replace(tmp_path, final_path)
+            # Retry rename on Windows in case Defender briefly scans the finished file
+            for attempt in range(10):
+                try:
+                    os.replace(tmp_path, final_path)
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.1 * (attempt + 1))
+
             dt = max(time.perf_counter() - t0, 1e-6)
             mbps = (received / (1024 ** 2)) / dt
-            print(
+            log(
                 f"[Upload Done]  {worker_id} -> {final_path} "
-                f"({received / (1024**3):.2f} GB @ {mbps:.1f} MB/s)",
-                flush=True,
+                f"({received / (1024**3):.2f} GB @ {mbps:.1f} MB/s)"
             )
 
             complete_job({
@@ -754,13 +986,20 @@ class DistilHandler(BaseHTTPRequestHandler):
                 "avg_k": avg_k,
             })
             self._send_json(200, {"ok": True, "path": final_path, "size_bytes": received})
+        except _DISCONNECT_ERRORS as e:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            log(f"[Upload Disconnected] {worker_id} {dataset}/{shard}: {e}")
         except Exception as e:
             if os.path.exists(tmp_path):
                 try:
                     os.remove(tmp_path)
                 except OSError:
                     pass
-            print(f"[Upload Error] {worker_id} {dataset}/{shard}: {e}", flush=True)
+            log(f"[Upload Error] {worker_id} {dataset}/{shard}: {e}")
             self._send_json(500, {"error": str(e)})
 
 
@@ -826,10 +1065,8 @@ def main() -> None:
         sys.exit(1)
 
     with _LOCK:
-        state = _load_state()
-        if _sync_existing_outputs(state):
-            state["updated_at"] = time.time()
-            _atomic_save(state)
+        _init_db()
+    _sync_existing_outputs()
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certfile=args.cert, keyfile=args.key)
@@ -841,17 +1078,19 @@ def main() -> None:
         max_workers=args.workers,
     )
 
-    print(f"Distillation HTTPS Server : https://{args.host}:{args.port}/")
-    print(f"Queue file                : {QUEUE_FILE}")
-    print(f"SSL cert                  : {args.cert}")
-    print(f"Worker thread pool        : {args.workers}")
-    print(f"API key protection        : {'ENABLED' if _ACTIVE_API_KEY else 'disabled'}")
+    log(f"Distillation HTTPS Server : https://{args.host}:{args.port}/")
+    log(f"SQLite DB                 : {DB_FILE}")
+    log(f"SSL cert                  : {args.cert}")
+    log(f"Worker thread pool        : {args.workers}")
+    log(f"API key protection        : {'ENABLED' if _ACTIVE_API_KEY else 'disabled'}")
 
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nShutting down.")
+        log("Shutting down.")
         server.server_close()
+        if _DB_CONN is not None:
+            _DB_CONN.close()
 
 
 if __name__ == "__main__":

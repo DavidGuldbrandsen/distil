@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-import os
-
-# Must be set before importing torch so the CUDA caching allocator reads it on init
-#os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
 import http.client
 import json
+import os
 import socket
 import ssl
 import sys
@@ -44,6 +40,7 @@ HEARTBEAT_INTERVAL_SEC = 30.0
 FLUSH_ROWS = 256
 SORT_BUFFER_SIZE = 512
 STREAM_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MB
+UPLOAD_MAX_RETRIES = 30               # ~15 minutes of retry tolerance if server restarts
 # ==============================================================================
 
 PARQUET_SCHEMA = pa.schema([
@@ -56,6 +53,11 @@ PARQUET_SCHEMA = pa.schema([
     ("topk_logits", pa.binary()),
     ("logsumexp", pa.binary()),
 ])
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
 
 
 def _fmt_progress_bar(pct: float, width: int = 20) -> str:
@@ -80,20 +82,16 @@ def ensure_model_weights(repo_id: str, local_dir: str) -> str:
     if has_config and has_weights:
         return str(model_dir)
 
-    print(f"Model weights not found in {model_dir}. Downloading {repo_id}...", flush=True)
+    log(f"Model weights not found in {model_dir}. Downloading {repo_id}...")
     try:
         from huggingface_hub import snapshot_download
     except ImportError:
-        print(
-            "Error: huggingface_hub is required to auto-download weights.\n"
-            "Install it with: pip install huggingface_hub",
-            file=sys.stderr,
-        )
+        log("Error: huggingface_hub is required. Install with: pip install huggingface_hub")
         sys.exit(1)
 
     model_dir.mkdir(parents=True, exist_ok=True)
     snapshot_download(repo_id=repo_id, local_dir=str(model_dir))
-    print(f"✓ Downloaded {repo_id} to {model_dir}", flush=True)
+    log(f"✓ Downloaded {repo_id} to {model_dir}")
     return str(model_dir)
 
 
@@ -167,14 +165,13 @@ def download_shard(dataset: str, shard_name: str, dest_path: Path) -> bool:
                         received += len(chunk)
             os.replace(tmp_path, dest_path)
             dt = max(time.perf_counter() - t0, 1e-6)
-            print(
+            log(
                 f"[Download] {dataset}/{shard_name} "
-                f"({received / (1024**2):.1f} MB @ {(received / (1024**2)) / dt:.1f} MB/s)",
-                flush=True,
+                f"({received / (1024**2):.1f} MB @ {(received / (1024**2)) / dt:.1f} MB/s)"
             )
             return True
         except Exception as e:
-            print(f"[Download Retry {attempt}/5] {dataset}/{shard_name}: {e}", flush=True)
+            log(f"[Download Retry {attempt}/5] {dataset}/{shard_name}: {e}")
             if tmp_path.exists():
                 try:
                     tmp_path.unlink()
@@ -205,7 +202,7 @@ def upload_shard(
     req_path = f"/api/distil/upload?{qs}"
     file_size = out_path.stat().st_size
 
-    for attempt in range(1, 6):
+    for attempt in range(1, UPLOAD_MAX_RETRIES + 1):
         conn = None
         try:
             t0 = time.perf_counter()
@@ -238,10 +235,9 @@ def upload_shard(
             if resp.status == 200:
                 dt = max(time.perf_counter() - t0, 1e-6)
                 mbps = (file_size / (1024 ** 2)) / dt
-                print(
+                log(
                     f"[Upload Done] {dataset}/{shard_name} "
-                    f"({file_size / (1024**3):.2f} GB @ {mbps:.1f} MB/s)",
-                    flush=True,
+                    f"({file_size / (1024**3):.2f} GB @ {mbps:.1f} MB/s)"
                 )
                 if out_path.exists():
                     try:
@@ -251,7 +247,7 @@ def upload_shard(
                 return
             raise RuntimeError(f"HTTP {resp.status}: {body}")
         except Exception as e:
-            print(f"[Upload Retry {attempt}/5] {dataset}/{shard_name}: {e}", flush=True)
+            log(f"[Upload Retry {attempt}/{UPLOAD_MAX_RETRIES}] {dataset}/{shard_name}: {e}")
             time.sleep(min(10 * attempt, 30))
         finally:
             if conn is not None:
@@ -260,7 +256,7 @@ def upload_shard(
                 except Exception:
                     pass
 
-    print(f"[Upload FAILED] {dataset}/{shard_name} kept at {out_path}", flush=True)
+    log(f"[Upload FAILED] {dataset}/{shard_name} kept at {out_path}")
 
 
 def pack_18bit(ids: np.ndarray) -> bytes:
@@ -349,7 +345,6 @@ def distill_batch(
     lengths = [len(x[2]) for x in batch_items]
     max_len = max(lengths)
 
-    # Build on CPU and copy once to GPU to avoid per-row H2D syncs
     input_ids = torch.zeros((bsz, max_len), dtype=torch.long)
     attention_mask = torch.zeros((bsz, max_len), dtype=torch.long)
     for i, (_, _, toks, _) in enumerate(batch_items):
@@ -365,11 +360,11 @@ def distill_batch(
         use_cache=False,
         return_dict=True,
     )
-    hidden = base_out.last_hidden_state  # [B, T, H]
+    hidden = base_out.last_hidden_state
     lm_head = model.lm_head
 
     flat_h_list = [hidden[i, :lengths[i]] for i in range(bsz)]
-    flat_h = torch.cat(flat_h_list, dim=0)  # [TotalToks, H]
+    flat_h = torch.cat(flat_h_list, dim=0)
     total_toks = flat_h.shape[0]
 
     all_counts = np.empty(total_toks, dtype=np.uint8)
@@ -379,9 +374,9 @@ def distill_batch(
 
     for start in range(0, total_toks, logit_chunk):
         end = min(start + logit_chunk, total_toks)
-        logits = lm_head(flat_h[start:end])  # [C, V] bf16
+        logits = lm_head(flat_h[start:end])
 
-        lse = torch.logsumexp(logits.float(), dim=-1)  # [C]
+        lse = torch.logsumexp(logits.float(), dim=-1)
 
         top_vals, top_idx = torch.topk(logits, k=MAX_K, dim=-1, largest=True, sorted=True)
         probs = torch.exp(top_vals.float() - lse.unsqueeze(-1))
@@ -493,10 +488,9 @@ def process_shard(
             pct = min(99.9, (docs_done / total_docs) * 100.0)
             eta_str = _fmt_eta(elapsed * (100.0 - pct) / pct) if pct > 0.1 else "--"
             bar = _fmt_progress_bar(pct)
-            print(
+            log(
                 f"  [{dataset}/{shard_name}] {bar} {pct:5.1f}% | "
-                f"{tokens_done:,} toks | {tps:,.0f} tok/s | avg_k={avg_k:.1f} | ETA {eta_str}",
-                flush=True,
+                f"{tokens_done:,} toks | {tps:,.0f} tok/s | avg_k={avg_k:.1f} | ETA {eta_str}"
             )
             try:
                 api_post("/api/distil/heartbeat", {
@@ -510,7 +504,7 @@ def process_shard(
                     "progress_pct": round(pct, 1),
                 })
             except Exception as e:
-                print(f"  [Heartbeat Warning] {e}", flush=True)
+                log(f"  [Heartbeat Warning] {e}")
             last_hb = now
 
     def _iter_sorted_windows():
@@ -543,17 +537,16 @@ def process_shard(
     os.replace(tmp_out, out_path)
     dt = max(time.perf_counter() - t0, 1e-6)
     avg_k = k_sum / max(tokens_done, 1)
-    print(
+    log(
         f"✓ Finished {dataset}/{shard_name}: {tokens_done:,} toks in {dt:.1f}s "
-        f"({tokens_done / dt:,.0f} tok/s, avg_k={avg_k:.1f})",
-        flush=True,
+        f"({tokens_done / dt:,.0f} tok/s, avg_k={avg_k:.1f})"
     )
     return tokens_done, avg_k
 
 
 def main() -> None:
     if not torch.cuda.is_available():
-        print("Error: CUDA GPU is required.", file=sys.stderr)
+        log("Error: CUDA GPU is required.")
         sys.exit(1)
 
     scratch = Path(SCRATCH_DIR)
@@ -565,17 +558,17 @@ def main() -> None:
 
     model_dir = ensure_model_weights(MODEL_REPO_ID, MODEL_PATH)
 
-    print(f"Loading Qwen teacher (eager BF16, sdpa, strict offline) from: {model_dir}", flush=True)
+    log(f"Loading Qwen teacher (eager BF16, sdpa, strict offline) from: {model_dir}")
     tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
     tokenizer.model_max_length = int(1e9)
     model = load_teacher_model(model_dir)
-    print(f"✓ Loaded {type(model).__name__} on {gpu_name}", flush=True)
+    log(f"✓ Loaded {type(model).__name__} on {gpu_name}")
 
-    print(f"Worker ID        : {worker_id} ({gpu_info})")
-    print(f"Server           : {SERVER_URL}")
-    print(f"Dataset          : {ACTIVE_DATASET}")
-    print(f"Storage Mode     : REMOTE HTTPS PUSH ({scratch})")
-    print(f"Auto Batch/Chunk : {batch_tokens} / {logit_chunk}\n", flush=True)
+    log(f"Worker ID        : {worker_id} ({gpu_info})")
+    log(f"Server           : {SERVER_URL}")
+    log(f"Dataset          : {ACTIVE_DATASET}")
+    log(f"Storage Mode     : REMOTE HTTPS PUSH ({scratch})")
+    log(f"Auto Batch/Chunk : {batch_tokens} / {logit_chunk}")
 
     upload_thread: Optional[threading.Thread] = None
     uploading_shard: Optional[str] = None
@@ -591,13 +584,13 @@ def main() -> None:
                     "exclude_shard": active_upload or "",
                 })
             except Exception as e:
-                print(f"[Claim Error] {e}. Retrying in 15s...", flush=True)
+                log(f"[Claim Error] {e}. Retrying in 15s...")
                 time.sleep(15)
                 continue
 
             job = resp.get("job")
             if not job:
-                print("No pending shards left. Waiting 60s...", flush=True)
+                log("No pending shards left. Waiting 60s...")
                 time.sleep(60)
                 continue
 
@@ -606,14 +599,14 @@ def main() -> None:
             seq_len = int(job["seq_len"])
             stride = int(job["stride"])
 
-            print(f"▶ Claimed {dataset}/{shard_name} (win={seq_len}/{stride})", flush=True)
+            log(f"▶ Claimed {dataset}/{shard_name} (win={seq_len}/{stride})")
             in_path = scratch / f"{dataset}__{shard_name}"
             base_name = os.path.splitext(shard_name)[0]
             out_path = scratch / f"{dataset}__{base_name}_p99_k{MAX_K}.parquet"
 
             if not in_path.is_file():
                 if not download_shard(dataset, shard_name, in_path):
-                    print("Failed to download input shard. Retrying in 30s...", flush=True)
+                    log("Failed to download input shard. Retrying in 30s...")
                     time.sleep(30)
                     continue
 
@@ -652,10 +645,10 @@ def main() -> None:
             upload_thread.start()
 
     except KeyboardInterrupt:
-        print("\nInterrupted. Waiting for any active upload to finish...", flush=True)
+        log("Interrupted. Waiting for any active upload to finish...")
         if upload_thread is not None and upload_thread.is_alive():
             upload_thread.join()
-        print("Clean exit.", flush=True)
+        log("Clean exit.")
 
 
 if __name__ == "__main__":
