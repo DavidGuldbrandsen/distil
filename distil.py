@@ -37,6 +37,8 @@ MAX_K = 64
 CUM_PROB_TARGET = 0.99
 
 HEARTBEAT_INTERVAL_SEC = 30.0
+CHECKPOINT_INTERVAL_SEC = 3600.0      # Save checkpoint at least every 60 minutes
+CHECKPOINT_INTERVAL_PCT = 10.0        # Save checkpoint at least every 10% progress
 FLUSH_ROWS = 256
 SORT_BUFFER_SIZE = 512
 STREAM_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MB
@@ -282,31 +284,44 @@ def auto_tune_vram() -> Tuple[str, float, int, int]:
     return props.name, vram_gb, 4096, 512
 
 
-def iter_windows(
+def iter_doc_windows(
     in_path: Path,
     tokenizer: AutoTokenizer,
     seq_len: int,
     stride: int,
+    start_doc_idx: int = 0,
 ):
+    """Yields (doc_idx, [(src, overlap, win_ids, byte_credit), ...]) starting from start_doc_idx."""
     pf = pq.ParquetFile(in_path)
     cols = pf.schema_arrow.names
     text_col = "text" if "text" in cols else cols[0]
     has_source = "source" in cols
     read_cols = [text_col, "source"] if has_source else [text_col]
-    pending_skipped = 0
+    pending_skipped_bytes = 0.0
+    doc_idx = 0
 
     for batch in pf.iter_batches(batch_size=512, columns=read_cols):
+        batch_len = len(batch)
+        if doc_idx + batch_len <= start_doc_idx:
+            doc_idx += batch_len
+            continue
+
         texts = batch.column(text_col).to_pylist()
-        sources = batch.column("source").to_pylist() if has_source else [""] * len(texts)
+        sources = batch.column("source").to_pylist() if has_source else [""] * batch_len
 
         for text, src in zip(texts, sources):
-            if not text or not isinstance(text, str):
-                pending_skipped += 1
+            cur_idx = doc_idx
+            doc_idx += 1
+            if cur_idx < start_doc_idx:
                 continue
+            if not text or not isinstance(text, str):
+                continue
+
+            doc_bytes = float(len(text.encode("utf-8")))
             ids = tokenizer.encode(text, add_special_tokens=False)
             n = len(ids)
             if n < 2:
-                pending_skipped += 1
+                pending_skipped_bytes += doc_bytes
                 continue
 
             wins = []
@@ -323,15 +338,17 @@ def iter_windows(
                 start += stride
 
             if not wins:
-                pending_skipped += 1
+                pending_skipped_bytes += doc_bytes
                 continue
 
-            credit = 1.0 / len(wins)
+            credit = doc_bytes / len(wins)
+            doc_items = []
             for idx, (w_src, w_ov, w_toks) in enumerate(wins):
-                c = credit + (pending_skipped if idx == 0 else 0.0)
+                c = credit + (pending_skipped_bytes if idx == 0 else 0.0)
                 if idx == 0:
-                    pending_skipped = 0
-                yield (w_src, w_ov, w_toks, c)
+                    pending_skipped_bytes = 0.0
+                doc_items.append((w_src, w_ov, w_toks, c))
+            yield (cur_idx, doc_items)
 
 
 @torch.inference_mode()
@@ -429,6 +446,31 @@ def distill_batch(
     return rows, total_toks, total_k_sum
 
 
+def _merge_part_files(part_paths: List[Path], out_path: Path) -> None:
+    """Combines checkpoint part files into the final output Parquet with low RAM usage."""
+    if len(part_paths) == 1:
+        os.replace(part_paths[0], out_path)
+        return
+
+    tmp_merged = out_path.with_suffix(".parquet.merge.tmp")
+    writer = pq.ParquetWriter(tmp_merged, PARQUET_SCHEMA, compression="zstd", compression_level=3)
+    try:
+        for p in part_paths:
+            pf = pq.ParquetFile(p)
+            for rg in range(pf.metadata.num_row_groups):
+                writer.write_table(pf.read_row_group(rg))
+    finally:
+        writer.close()
+
+    os.replace(tmp_merged, out_path)
+    for p in part_paths:
+        if p.exists():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
 def process_shard(
     model: AutoModelForCausalLM,
     tokenizer: AutoTokenizer,
@@ -443,20 +485,69 @@ def process_shard(
     in_path: Path,
     out_path: Path,
 ) -> Tuple[int, float]:
-    tmp_out = out_path.with_suffix(".parquet.tmp")
-    writer = pq.ParquetWriter(tmp_out, PARQUET_SCHEMA, compression="zstd", compression_level=3)
+    pf_meta = pq.ParquetFile(in_path)
+    cols = pf_meta.schema_arrow.names
+    text_col_idx = cols.index("text") if "text" in cols else 0
+    total_text_bytes = max(
+        sum(
+            pf_meta.metadata.row_group(rg).column(text_col_idx).total_uncompressed_size
+            for rg in range(pf_meta.metadata.num_row_groups)
+        ),
+        1,
+    )
+    del pf_meta
 
-    total_docs = max(pq.ParquetFile(in_path).metadata.num_rows, 1)
-    docs_done = 0.0
+    ckpt_path = out_path.with_suffix(".ckpt.json")
+    part_prefix = out_path.with_suffix("")
+
+    def _part_path(idx: int) -> Path:
+        return Path(f"{part_prefix}.part_{idx:04d}.parquet")
+
+    # Attempt to resume from existing checkpoint
+    start_doc_idx = 0
+    part_idx = 0
+    tokens_done = 0
+    k_sum = 0
+    bytes_done = 0.0
+    prior_elapsed = 0.0
+    part_files: List[Path] = []
+
+    if ckpt_path.is_file():
+        try:
+            with open(ckpt_path, "r", encoding="utf-8") as f:
+                ckpt = json.load(f)
+            n_parts = int(ckpt.get("next_part_idx", 0))
+            expected_parts = [_part_path(i) for i in range(n_parts)]
+            if n_parts > 0 and all(p.is_file() for p in expected_parts):
+                start_doc_idx = int(ckpt["next_doc_idx"])
+                part_idx = n_parts
+                tokens_done = int(ckpt["tokens_done"])
+                k_sum = int(ckpt["k_sum"])
+                bytes_done = float(ckpt["bytes_done"])
+                prior_elapsed = float(ckpt.get("elapsed_sec", 0.0))
+                part_files = expected_parts
+                resume_pct = min(99.9, (bytes_done / total_text_bytes) * 100.0)
+                log(
+                    f"[Resume] {dataset}/{shard_name} from {resume_pct:.1f}% "
+                    f"(doc {start_doc_idx:,}, {tokens_done:,} toks, {n_parts} saved part(s))"
+                )
+        except Exception as e:
+            log(f"[Resume Warning] Ignoring invalid checkpoint {ckpt_path.name}: {e}")
 
     t0 = time.perf_counter()
     last_hb = t0
-    tokens_done = 0
-    k_sum = 0
+    last_ckpt_time = t0
+    last_ckpt_pct = min(99.9, (bytes_done / total_text_bytes) * 100.0)
+    session_tokens_start = tokens_done
+
     row_buf: List[Dict[str, Any]] = []
     batch_items: List[Tuple[str, int, List[int], float]] = []
     batch_max_len = 0
     hb_thread: Optional[threading.Thread] = None
+
+    cur_part_tmp = Path(f"{_part_path(part_idx)}.tmp")
+    writer = pq.ParquetWriter(cur_part_tmp, PARQUET_SCHEMA, compression="zstd", compression_level=3)
+    part_has_rows = False
 
     def _send_heartbeat(payload: Dict[str, Any]) -> None:
         try:
@@ -465,14 +556,54 @@ def process_shard(
             log(f"  [Heartbeat Warning] {e}")
 
     def _flush_rows() -> None:
+        nonlocal part_has_rows
         if not row_buf:
             return
         table = pa.Table.from_pylist(row_buf, schema=PARQUET_SCHEMA)
         writer.write_table(table)
         row_buf.clear()
+        part_has_rows = True
+
+    def _save_checkpoint(next_doc_idx: int) -> None:
+        nonlocal writer, cur_part_tmp, part_idx, part_has_rows, last_ckpt_time, last_ckpt_pct
+        _flush_rows()
+        if not part_has_rows:
+            return
+
+        writer.close()
+        final_part = _part_path(part_idx)
+        os.replace(cur_part_tmp, final_part)
+        part_files.append(final_part)
+
+        now = time.perf_counter()
+        pct = min(99.9, (bytes_done / total_text_bytes) * 100.0)
+        part_idx += 1
+
+        ckpt_tmp = ckpt_path.with_suffix(".ckpt.json.tmp")
+        with open(ckpt_tmp, "w", encoding="utf-8") as f:
+            json.dump({
+                "next_doc_idx": next_doc_idx,
+                "next_part_idx": part_idx,
+                "tokens_done": tokens_done,
+                "k_sum": k_sum,
+                "bytes_done": bytes_done,
+                "elapsed_sec": prior_elapsed + (now - t0),
+            }, f, indent=2)
+        os.replace(ckpt_tmp, ckpt_path)
+
+        log(
+            f"[Checkpoint] {dataset}/{shard_name} saved {final_part.name} "
+            f"at {pct:.1f}% (doc {next_doc_idx:,} | {tokens_done:,} toks)"
+        )
+
+        cur_part_tmp = Path(f"{_part_path(part_idx)}.tmp")
+        writer = pq.ParquetWriter(cur_part_tmp, PARQUET_SCHEMA, compression="zstd", compression_level=3)
+        part_has_rows = False
+        last_ckpt_time = now
+        last_ckpt_pct = pct
 
     def _run_batch() -> None:
-        nonlocal tokens_done, k_sum, last_hb, batch_max_len, docs_done, hb_thread
+        nonlocal tokens_done, k_sum, last_hb, batch_max_len, bytes_done, hb_thread
         if not batch_items:
             return
         batch_credit = sum(x[3] for x in batch_items)
@@ -480,7 +611,7 @@ def process_shard(
         row_buf.extend(rows)
         tokens_done += n_toks
         k_sum += n_k
-        docs_done += batch_credit
+        bytes_done += batch_credit
         batch_items.clear()
         batch_max_len = 0
 
@@ -489,11 +620,12 @@ def process_shard(
 
         now = time.perf_counter()
         if now - last_hb >= HEARTBEAT_INTERVAL_SEC:
-            elapsed = max(now - t0, 1e-6)
-            tps = tokens_done / elapsed
+            session_elapsed = max(now - t0, 1e-6)
+            total_elapsed = prior_elapsed + session_elapsed
+            tps = (tokens_done - session_tokens_start) / session_elapsed
             avg_k = k_sum / max(tokens_done, 1)
-            pct = min(99.9, (docs_done / total_docs) * 100.0)
-            eta_str = _fmt_eta(elapsed * (100.0 - pct) / pct) if pct > 0.1 else "--"
+            pct = min(99.9, (bytes_done / total_text_bytes) * 100.0)
+            eta_str = _fmt_eta(total_elapsed * (100.0 - pct) / pct) if pct > 0.1 else "--"
             bar = _fmt_progress_bar(pct)
             log(
                 f"  [{dataset}/{shard_name}] {bar} {pct:5.1f}% | "
@@ -514,35 +646,64 @@ def process_shard(
                 hb_thread.start()
             last_hb = now
 
-    def _iter_sorted_windows():
-        buf = []
-        for item in iter_windows(in_path, tokenizer, seq_len, stride):
-            buf.append(item)
+    def _iter_sorted_doc_chunks():
+        buf: List[Tuple[str, int, List[int], float]] = []
+        last_doc = start_doc_idx - 1
+        for doc_idx, doc_items in iter_doc_windows(in_path, tokenizer, seq_len, stride, start_doc_idx):
+            buf.extend(doc_items)
+            last_doc = doc_idx
             if len(buf) >= SORT_BUFFER_SIZE:
                 buf.sort(key=lambda x: len(x[2]))
-                yield from buf
-                buf.clear()
+                yield (buf, last_doc)
+                buf = []
         if buf:
             buf.sort(key=lambda x: len(x[2]))
-            yield from buf
+            yield (buf, last_doc)
 
     try:
-        for item in _iter_sorted_windows():
-            L = len(item[2])
-            new_max = max(batch_max_len, L)
-            if batch_items and ((len(batch_items) + 1) * new_max > batch_tokens):
+        for chunk_items, last_doc_idx in _iter_sorted_doc_chunks():
+            for item in chunk_items:
+                L = len(item[2])
+                new_max = max(batch_max_len, L)
+                if batch_items and ((len(batch_items) + 1) * new_max > batch_tokens):
+                    _run_batch()
+                    new_max = L
+                batch_items.append(item)
+                batch_max_len = new_max
+
+            # Check if a checkpoint is due (only flush at clean document-chunk boundaries)
+            now = time.perf_counter()
+            pct = min(99.9, (bytes_done / total_text_bytes) * 100.0)
+            if (now - last_ckpt_time >= CHECKPOINT_INTERVAL_SEC) or (pct - last_ckpt_pct >= CHECKPOINT_INTERVAL_PCT):
                 _run_batch()
-                new_max = L
-            batch_items.append(item)
-            batch_max_len = new_max
+                _save_checkpoint(last_doc_idx + 1)
 
         _run_batch()
         _flush_rows()
     finally:
         writer.close()
 
-    os.replace(tmp_out, out_path)
-    dt = max(time.perf_counter() - t0, 1e-6)
+    if part_has_rows or not part_files:
+        final_part = _part_path(part_idx)
+        os.replace(cur_part_tmp, final_part)
+        part_files.append(final_part)
+    elif cur_part_tmp.exists():
+        try:
+            cur_part_tmp.unlink()
+        except OSError:
+            pass
+
+    if len(part_files) > 1:
+        log(f"[Merge] Combining {len(part_files)} checkpoint parts for {dataset}/{shard_name}...")
+    _merge_part_files(part_files, out_path)
+
+    if ckpt_path.exists():
+        try:
+            ckpt_path.unlink()
+        except OSError:
+            pass
+
+    dt = max(prior_elapsed + (time.perf_counter() - t0), 1e-6)
     avg_k = k_sum / max(tokens_done, 1)
     log(
         f"✓ Finished {dataset}/{shard_name}: {tokens_done:,} toks in {dt:.1f}s "
@@ -576,6 +737,7 @@ def main() -> None:
     log(f"Dataset          : {ACTIVE_DATASET}")
     log(f"Storage Mode     : REMOTE HTTPS PUSH ({scratch})")
     log(f"Auto Batch/Chunk : {batch_tokens} / {logit_chunk}")
+    log(f"Checkpoints      : every {CHECKPOINT_INTERVAL_PCT:.0f}% or {CHECKPOINT_INTERVAL_SEC / 60:.0f} min")
 
     upload_thread: Optional[threading.Thread] = None
     uploading_shard: Optional[str] = None
