@@ -456,16 +456,23 @@ def process_shard(
     row_buf: List[Dict[str, Any]] = []
     batch_items: List[Tuple[str, int, List[int], float]] = []
     batch_max_len = 0
+    hb_thread: Optional[threading.Thread] = None
 
-    def _flush_rows():
+    def _send_heartbeat(payload: Dict[str, Any]) -> None:
+        try:
+            api_post("/api/distil/heartbeat", payload, timeout=3.0)
+        except Exception as e:
+            log(f"  [Heartbeat Warning] {e}")
+
+    def _flush_rows() -> None:
         if not row_buf:
             return
         table = pa.Table.from_pylist(row_buf, schema=PARQUET_SCHEMA)
         writer.write_table(table)
         row_buf.clear()
 
-    def _run_batch():
-        nonlocal tokens_done, k_sum, last_hb, batch_max_len, docs_done
+    def _run_batch() -> None:
+        nonlocal tokens_done, k_sum, last_hb, batch_max_len, docs_done, hb_thread
         if not batch_items:
             return
         batch_credit = sum(x[3] for x in batch_items)
@@ -492,8 +499,8 @@ def process_shard(
                 f"  [{dataset}/{shard_name}] {bar} {pct:5.1f}% | "
                 f"{tokens_done:,} toks | {tps:,.0f} tok/s | avg_k={avg_k:.1f} | ETA {eta_str}"
             )
-            try:
-                api_post("/api/distil/heartbeat", {
+            if hb_thread is None or not hb_thread.is_alive():
+                payload = {
                     "worker_id": worker_id,
                     "gpu_info": gpu_info,
                     "dataset": dataset,
@@ -502,9 +509,9 @@ def process_shard(
                     "tok_per_sec": round(tps, 1),
                     "avg_k": round(avg_k, 2),
                     "progress_pct": round(pct, 1),
-                })
-            except Exception as e:
-                log(f"  [Heartbeat Warning] {e}")
+                }
+                hb_thread = threading.Thread(target=_send_heartbeat, args=(payload,), daemon=True)
+                hb_thread.start()
             last_hb = now
 
     def _iter_sorted_windows():
