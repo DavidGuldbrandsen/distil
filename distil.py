@@ -24,7 +24,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 # ==============================================================================
 # CONFIGURATION
 # ==============================================================================
-DISTIL_VERSION = "1.0.0"
+DISTIL_VERSION = "1.0.1"
 
 SERVER_URL = "https://sg.otiumcode.com:9012"
 ACTIVE_DATASET = "danish_dynaword"
@@ -40,9 +40,8 @@ MAX_K = 64
 CUM_PROB_TARGET = 0.99
 
 HEARTBEAT_INTERVAL_SEC = 30.0
-UPLOAD_HEARTBEAT_SEC = 60.0           # Keep lease alive during long uploads
-CHECKPOINT_INTERVAL_SEC = 3600.0      # Save checkpoint at least every 60 minutes
-CHECKPOINT_INTERVAL_PCT = 10.0        # Save checkpoint at least every 10% progress
+UPLOAD_HEARTBEAT_SEC = 15.0           # Report live upload progress & keep lease alive
+CHECKPOINT_INTERVAL_SEC = 1800.0      # Save mid-shard checkpoint every 30 minutes
 FLUSH_ROWS = 256
 SORT_BUFFER_SIZE = 512                # Standard path (RTX 6000 / 4090 / other)
 STREAM_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MB
@@ -235,7 +234,7 @@ def upload_shard(
     tokens_done: int,
     avg_k: float,
 ) -> bool:
-    """Uploads a completed shard synchronously while keeping its server lease alive."""
+    """Uploads a completed shard synchronously while reporting live progress and keeping its lease alive."""
     parsed = urllib.parse.urlparse(SERVER_URL)
     host = parsed.hostname or "localhost"
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -247,12 +246,28 @@ def upload_shard(
         "avg_k": f"{avg_k:.2f}",
     })
     req_path = f"/api/distil/upload?{qs}"
-    file_size = out_path.stat().st_size
+    file_size = max(out_path.stat().st_size, 1)
 
+    up_state = {"sent": 0, "t0": time.perf_counter()}
     stop_hb = threading.Event()
 
     def _upload_hb_loop() -> None:
         while not stop_hb.is_set():
+            sent = up_state["sent"]
+            elapsed = max(time.perf_counter() - up_state["t0"], 1e-6)
+            pct = min(99.9, (sent / file_size) * 100.0)
+            bps = sent / elapsed
+            eta_sec = ((file_size - sent) / bps) if bps > 0 else None
+
+            if sent > 0:
+                mbps = bps / (1024 ** 2)
+                eta_str = _fmt_eta(eta_sec) if eta_sec is not None else "--"
+                bar = _fmt_progress_bar(pct)
+                log(
+                    f"  [Upload {dataset}/{shard_name}] {bar} {pct:5.1f}% | "
+                    f"{sent / (1024**3):.2f}/{file_size / (1024**3):.2f} GB @ {mbps:.1f} MB/s | ETA {eta_str}"
+                )
+
             try:
                 api_post("/api/distil/heartbeat", {
                     "worker_id": worker_id,
@@ -264,8 +279,8 @@ def upload_shard(
                     "tokens_done": tokens_done,
                     "tok_per_sec": 0.0,
                     "avg_k": round(avg_k, 2),
-                    "progress_pct": 100.0,
-                    "eta_sec": None,
+                    "progress_pct": round(pct, 1),
+                    "eta_sec": round(eta_sec, 1) if eta_sec is not None else None,
                 }, timeout=5.0)
             except Exception as e:
                 log(f"  [Upload Heartbeat Warning] {e}")
@@ -279,7 +294,8 @@ def upload_shard(
         for attempt in range(1, UPLOAD_MAX_RETRIES + 1):
             conn = None
             try:
-                t0 = time.perf_counter()
+                up_state["sent"] = 0
+                up_state["t0"] = time.perf_counter()
                 if parsed.scheme == "https":
                     conn = http.client.HTTPSConnection(host, port, timeout=180, context=_make_ssl_context())
                 else:
@@ -303,11 +319,12 @@ def upload_shard(
                         if not chunk:
                             break
                         conn.send(chunk)
+                        up_state["sent"] += len(chunk)
 
                 resp = conn.getresponse()
                 body = resp.read().decode("utf-8", errors="replace")
                 if resp.status == 200:
-                    dt = max(time.perf_counter() - t0, 1e-6)
+                    dt = max(time.perf_counter() - up_state["t0"], 1e-6)
                     mbps = (file_size / (1024 ** 2)) / dt
                     log(
                         f"[Upload Done] {dataset}/{shard_name} "
@@ -632,7 +649,6 @@ def process_shard_standard(
     t0 = time.perf_counter()
     last_hb = t0
     last_ckpt_time = t0
-    last_ckpt_pct = min(99.9, (bytes_done / total_text_bytes) * 100.0)
     session_tokens_start = tokens_done
 
     row_buf: List[Dict[str, Any]] = []
@@ -660,7 +676,7 @@ def process_shard_standard(
         part_has_rows = True
 
     def _save_checkpoint(next_doc_idx: int) -> None:
-        nonlocal writer, cur_part_tmp, part_idx, part_has_rows, last_ckpt_time, last_ckpt_pct
+        nonlocal writer, cur_part_tmp, part_idx, part_has_rows, last_ckpt_time
         _flush_rows()
         if not part_has_rows:
             return
@@ -695,7 +711,6 @@ def process_shard_standard(
         writer = pq.ParquetWriter(cur_part_tmp, schema, compression="zstd", compression_level=3)
         part_has_rows = False
         last_ckpt_time = now
-        last_ckpt_pct = pct
 
     def _run_batch() -> None:
         nonlocal tokens_done, k_sum, last_hb, batch_max_len, bytes_done, hb_thread
@@ -770,9 +785,7 @@ def process_shard_standard(
                 batch_items.append(item)
                 batch_max_len = new_max
 
-            now = time.perf_counter()
-            pct = min(99.9, (bytes_done / total_text_bytes) * 100.0)
-            if (now - last_ckpt_time >= CHECKPOINT_INTERVAL_SEC) or (pct - last_ckpt_pct >= CHECKPOINT_INTERVAL_PCT):
+            if time.perf_counter() - last_ckpt_time >= CHECKPOINT_INTERVAL_SEC:
                 _run_batch()
                 _save_checkpoint(last_doc_idx + 1)
 
@@ -1160,7 +1173,6 @@ def process_shard_5090(
         row_buf: List[Dict[str, Any]] = []
         last_hb = t0
         last_ckpt_time = t0
-        last_ckpt_pct = min(99.9, (bytes_done_init / total_text_bytes) * 100.0)
         hb_thread: Optional[threading.Thread] = None
 
         cur_part_tmp = Path(f"{_part_path(part_idx)}.tmp")
@@ -1183,7 +1195,7 @@ def process_shard_5090(
             part_has_rows = True
 
         def _save_checkpoint(next_doc_idx: int) -> None:
-            nonlocal writer, cur_part_tmp, part_idx, part_has_rows, last_ckpt_time, last_ckpt_pct
+            nonlocal writer, cur_part_tmp, part_idx, part_has_rows, last_ckpt_time
             _flush_rows()
             if not part_has_rows:
                 return
@@ -1218,7 +1230,6 @@ def process_shard_5090(
             writer = pq.ParquetWriter(cur_part_tmp, schema, compression="zstd", compression_level=3)
             part_has_rows = False
             last_ckpt_time = now
-            last_ckpt_pct = pct
 
         try:
             while True:
@@ -1269,12 +1280,8 @@ def process_shard_5090(
                         hb_thread.start()
                     last_hb = now
 
-                if boundary_doc is not None:
-                    pct = min(99.9, (stats["bytes_done"] / total_text_bytes) * 100.0)
-                    if (now - last_ckpt_time >= CHECKPOINT_INTERVAL_SEC) or (
-                        pct - last_ckpt_pct >= CHECKPOINT_INTERVAL_PCT
-                    ):
-                        _save_checkpoint(boundary_doc)
+                if boundary_doc is not None and (now - last_ckpt_time >= CHECKPOINT_INTERVAL_SEC):
+                    _save_checkpoint(boundary_doc)
 
             _flush_rows()
         except BaseException as e:
@@ -1372,7 +1379,7 @@ def main() -> None:
     log(f"Dataset          : {ACTIVE_DATASET}")
     log(f"Storage Mode     : REMOTE HTTPS PUSH ({scratch})")
     log(f"Auto Batch/Chunk : {batch_tokens} / {logit_chunk}")
-    log(f"Checkpoints      : every {CHECKPOINT_INTERVAL_PCT:.0f}% or {CHECKPOINT_INTERVAL_SEC / 60:.0f} min")
+    log(f"Checkpoints      : every {CHECKPOINT_INTERVAL_SEC / 60:.0f} min")
 
     process_fn = process_shard_5090 if is_5090 else process_shard_standard
 
@@ -1442,7 +1449,7 @@ def main() -> None:
                     except OSError:
                         pass
 
-            # Upload synchronously with lease heartbeats before claiming the next shard
+            # Upload synchronously with live progress & lease heartbeats before claiming the next shard
             if not upload_shard(dataset, shard_name, worker_id, gpu_info, out_path, tokens_done, avg_k):
                 log("Upload failed after retries. Waiting 60s before retrying...")
                 time.sleep(60)

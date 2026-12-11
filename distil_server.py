@@ -322,8 +322,8 @@ def get_status() -> Dict[str, Any]:
                 "tokens_done": s.get("tokens_done", 0),
                 "tok_per_sec": 0.0 if is_up else s.get("tok_per_sec", 0.0),
                 "avg_k": s.get("avg_k", 0.0),
-                "progress_pct": 100.0 if is_up else float(s.get("progress_pct", 0.0)),
-                "eta_sec": None if is_up else s.get("eta_sec"),
+                "progress_pct": float(s.get("progress_pct", 0.0)),
+                "eta_sec": s.get("eta_sec"),
                 "last_ping_sec": max(0, int(now - last_seen)),
                 "lease_left_sec": max(0, int((s.get("lease_until") or 0) - now)),
             }
@@ -663,7 +663,7 @@ function fmtEta(sec) {
   return `${m}m ${String(r).padStart(2, "0")}s`;
 }
 function fmtProg(pct, status) {
-  const p = Math.max(0, Math.min(100, (status === "done" || status === "uploading") ? 100 : (pct || 0)));
+  const p = Math.max(0, Math.min(100, status === "done" ? 100 : (pct || 0)));
   const cls = status === "done" ? "mini-bar-fill done" : (status === "uploading" ? "mini-bar-fill uploading" : "mini-bar-fill");
   return `<div class="prog-wrap">
     <div class="mini-bar-bg"><div class="${cls}" style="width:${p.toFixed(1)}%"></div></div>
