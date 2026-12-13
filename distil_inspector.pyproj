@@ -22,8 +22,10 @@
     <EnableUnmanagedDebugging>false</EnableUnmanagedDebugging>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="distil.py" />
     <Compile Include="distil_inspector.py" />
     <Compile Include="distil_server.py" />
+    <Compile Include="split_oversized_shards.py" />
   </ItemGroup>
   <ItemGroup>
     <Interpreter Include="env\">
